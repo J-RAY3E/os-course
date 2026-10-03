@@ -19,7 +19,7 @@ get_metric() {
     ' "$tmp"
 }
 
-echo "timestamp,state,run_id,wall_s,user_s,sys_s,cycles,instructions,ipc,cache_refs,cache_misses,miss_rate_pct,page_faults,minor_faults,major_faults" > "$OUT"
+echo "timestamp,state,run_id,wall_s,user_s,sys_s,cycles,instructions,ipc,cache_refs,cache_misses,miss_rate_pct,page_faults,minor_faults,major_faults,context_switches" > "$OUT"
 
 for ((i=1; i<=N; i++)); do
     for state in read write; do
@@ -28,7 +28,7 @@ for ((i=1; i<=N; i++)); do
 
         tmp=$(mktemp)
         perf stat --no-big-num \
-            -e cycles,instructions,cache-references,cache-misses,page-faults,minor-faults,major-faults \
+            -e cycles,instructions,cache-references,cache-misses,page-faults,minor-faults,major-faults,context-switches \
             -- taskset -c "$CORE" ./out/graph_traverse "${args[@]}" \
             >/dev/null 2>"$tmp"
 
@@ -42,6 +42,7 @@ for ((i=1; i<=N; i++)); do
         page_faults=$(get_metric "page-faults")
         minor_faults=$(get_metric "minor-faults")
         major_faults=$(get_metric "major-faults")
+	context_switches=$(get_metric "context-switches")
 
         ipc=$(awk -v i="$instructions" -v c="$cycles" \
             'BEGIN { if(c > 0) printf "%.6f", i/c; else print "0" }')
@@ -49,7 +50,7 @@ for ((i=1; i<=N; i++)); do
         miss_rate=$(awk -v m="$cache_misses" -v r="$cache_refs" \
             'BEGIN { if(r > 0) printf "%.6f", 100*m/r; else print "0" }')
 
-        echo "$(date +%s.%N),$state,$i,$wall,$user,$sys,$cycles,$instructions,$ipc,$cache_refs,$cache_misses,$miss_rate,$page_faults,$minor_faults,$major_faults" >> "$OUT"
+        echo "$(date +%s.%N),$state,$i,$wall,$user,$sys,$cycles,$instructions,$ipc,$cache_refs,$cache_misses,$miss_rate,$page_faults,$minor_faults,$major_faults,$context_switches" >> "$OUT"
 
         rm -f "$tmp"
     done
