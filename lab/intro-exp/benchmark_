@@ -2,10 +2,10 @@
 set -euo pipefail
 
 CORE=2
-N=30
+N=150
 ITER=1
 GRAPH="graph-seq.bin"
-OUT="results_.csv"
+OUT="results_read.csv"
 
 get_metric() {
     awk -v pat="$1" '

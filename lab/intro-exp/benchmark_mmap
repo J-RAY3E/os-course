@@ -2,7 +2,7 @@
 set -euo pipefail
 
 CORE=2
-N=30
+N=150
 ITER=1
 GRAPH="graph-seq.bin"
 OUT="results_mmap.csv"
