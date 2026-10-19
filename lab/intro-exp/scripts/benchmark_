@@ -5,7 +5,7 @@ CORE=2
 N=150
 ITER=1
 GRAPH="graph-seq.bin"
-OUT="results_read.csv"
+OUT="task/data/results_read.csv"
 
 get_metric() {
     awk -v pat="$1" '
