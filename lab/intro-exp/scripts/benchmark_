@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CORE=2
+N=150
+ITER=1
+GRAPH="graph-seq.bin"
+OUT="task/data/results_read.csv"
+
+get_metric() {
+    awk -v pat="$1" '
+        index($0, pat) {
+            val = $1
+            gsub(/,/, "", val)
+            gsub(/[^0-9.]/, "", val)
+            print (val == "" ? 0 : val)
+            exit
+        }
+    ' "$tmp"
+}
+
+echo "timestamp,state,run_id,wall_s,user_s,sys_s,cycles,instructions,ipc,cache_refs,cache_misses,miss_rate_pct,page_faults,minor_faults,major_faults,context_switches" > "$OUT"
+
+for ((i=1; i<=N; i++)); do
+    for state in read write; do
+        args=("$ITER" "$GRAPH")
+        [[ "$state" == "write" ]] && args=(--write "$ITER" "$GRAPH")
+
+        tmp=$(mktemp)
+        perf stat --no-big-num \
+            -e cycles,instructions,cache-references,cache-misses,page-faults,minor-faults,major-faults,context-switches \
+            -- taskset -c "$CORE" ./out/graph_traverse "${args[@]}" \
+            >/dev/null 2>"$tmp"
+
+        wall=$(get_metric "seconds time elapsed")
+        user=$(get_metric "seconds user")
+        sys=$(get_metric "seconds sys")
+        cycles=$(get_metric "cycles")
+        instructions=$(get_metric "instructions")
+        cache_refs=$(get_metric "cache-references")
+        cache_misses=$(get_metric "cache-misses")
+        page_faults=$(get_metric "page-faults")
+        minor_faults=$(get_metric "minor-faults")
+        major_faults=$(get_metric "major-faults")
+	context_switches=$(get_metric "context-switches")
+
+        ipc=$(awk -v i="$instructions" -v c="$cycles" \
+            'BEGIN { if(c > 0) printf "%.6f", i/c; else print "0" }')
+
+        miss_rate=$(awk -v m="$cache_misses" -v r="$cache_refs" \
+            'BEGIN { if(r > 0) printf "%.6f", 100*m/r; else print "0" }')
+
+        echo "$(date +%s.%N),$state,$i,$wall,$user,$sys,$cycles,$instructions,$ipc,$cache_refs,$cache_misses,$miss_rate,$page_faults,$minor_faults,$major_faults,$context_switches" >> "$OUT"
+
+        rm -f "$tmp"
+    done
+done

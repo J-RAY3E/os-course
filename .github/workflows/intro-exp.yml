@@ -1,0 +1,39 @@
+name: Test Intro Exp
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - 'lab/intro-exp/**'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: silkeh/clang:latest
+    defaults:
+      run:
+        working-directory: ./lab/intro-exp
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # -Wall -Wextra -Werror matches the flags the test harness itself uses,
+      # so this step fails on any compiler warning the lab could introduce.
+      - name: Build
+        run: |
+          cc -Wall -Wextra -Werror -O2 src/graph_traverse.c     -o /tmp/graph_traverse
+          cc -Wall -Wextra -Werror -O2 src/graph_traverse_mmap.c -o /tmp/graph_traverse_mmap
+
+      # -s tests is required: tests/ is not a package, so a bare
+      # `unittest discover` would collect zero tests and pass vacuously.
+      - name: Test No Cache
+        run: python3 -m unittest discover -s tests
+
+  # clang-format and clang-tidy are intentionally not enforced here.
+  # src/*.c and src/*.h are upstream template code that this lab does not
+  # modify: enforcing the repository style would reformat ~775 lines and
+  # surface 48 analyzer warnings, adding a large unrelated diff to the PR.
+  # See the PR description for the discussion.
