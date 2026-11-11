@@ -5,6 +5,7 @@
 #include<stdlib.h>
 #include<unistd.h>
 #include<stdio.h>
+#include "parser.h"
 
 char* resolve_path(char* command){
     // this function will return the absolute path of the command if it is valid
@@ -57,12 +58,34 @@ int resolve_logical_and(char argv[]) {
     return 0;
 }
 //takes a array
-int resolve_pipe(char** argv) {
-    for (int i = 0; argv[i] != NULL; i++) {
-        if (strcmp(argv[i], "|") == 0) {
-            return i;
-        }
+
+char*** resolve_pipe(char** argv){
+
+    int idx_pipe =  is_pipe(argv);
+
+    if (idx_pipe == -1)
+        return NULL;
+
+    // suport max 2 processes in the pipe - test pourposes
+    char*** comands_list = malloc(3 * sizeof(*comands_list));
+
+    for (int i=0; i < 2; i ++){
+        comands_list[i] = malloc(5 * sizeof(*comands_list[i]));
     }
-    return 0;
+
+    int n_c = 0;
+    int poss = 0;
+
+    for(int i = 0; argv[i] != NULL; i++){
+        if (idx_pipe == i) {
+            comands_list[n_c][poss] = NULL;
+            n_c ++;
+            poss = 0;
+            continue;
+        }
+        comands_list[n_c][poss++] = argv[i];
+    }
+
+    return comands_list;
 
 }

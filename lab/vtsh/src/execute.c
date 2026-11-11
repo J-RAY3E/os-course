@@ -75,3 +75,6 @@ int execute_pipe(const char *command1, char *const argv1[], const char *command2
 
 }
 
+int execute_background_process(const char *command,char *const argv[]){
+    
+}
