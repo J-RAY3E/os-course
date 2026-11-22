@@ -1,11 +1,11 @@
 #ifndef RESOLVER_H
 #define RESOLVER_H
 
-char* resolve_path(char* command);
+#include "parser.h"
 
-int resolve_logical_or(char argv[]);
-int resolve_logical_and(char argv[]);
-
-char*** resolve_pipe(char** argv);
+/* Returns a heap allocated executable path, or NULL when command is not found.
+ */
+char* resolve_path(const char* command);
+int resolve_ast(const AstNode* root);
 
 #endif

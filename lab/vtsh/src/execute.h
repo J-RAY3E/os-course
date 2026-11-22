@@ -1,7 +1,8 @@
-#ifndef __EXECUTE_H
-#define __EXECUTE_H
+#ifndef EXECUTE_H
+#define EXECUTE_H
 
-int execute_command(const char *command,char *const argv[]);
-int execute_pipe(const char *command1, char *const argv1[], const char *command2, char *const argv2[]);
+#include "resolver.h"
+
+int execute_command(const char* command, char* const argv[]);
 
 #endif

@@ -1,88 +1,68 @@
-#include<stdio.h>
-#include<string.h>
-#include<stdlib.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 
+#include "builtins.h"
 #include "parser.h"
+#include "process_manager.h"
 #include "resolver.h"
-#include "execute.h"
 
-int main() {
+int main(void) {
+  setvbuf(stdin, NULL, _IONBF, 0);
+  builtins_init();
 
-  printf("Hello, world!\n");
+  signal(SIGINT, SIG_IGN);
+  struct sigaction act = {0};
+  sigemptyset(&act.sa_mask);
+  act.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+  act.sa_handler = take_children_processes;
 
-  char str[100];
+  sigaction(SIGCHLD, &act, NULL);
 
-  while (1) {
-    printf(">");
+  char line[4096];
+  char prompt[PATH_MAX + 32];
+
+  for (;;) {
+    if (isatty(STDIN_FILENO)) {
+      builtins_prompt(prompt, sizeof prompt);
+    } else {
+      snprintf(prompt, sizeof prompt, "vtsh> ");
+    }
+    fputs(prompt, stdout);
     fflush(stdout);
 
-    if (fgets(str, sizeof(str), stdin) == NULL)
+    if (!fgets(line, sizeof(line), stdin))
       break;
-
-    str[strcspn(str, "\r\n")] = '\0';
-
-    if (str[0] == '\0')
-      continue;
-
-    if (strcmp(str, "exit") == 0)
-      break;
-
-    char **tokens = split(str);
-    if (tokens == NULL || tokens[0] == NULL)
-      continue;
-
-    //just pipe implementation for testing purposes
-    if (is_pipe(tokens) != -1){
-
-      char*** command_list = resolve_pipe(tokens);
-
-      if (command_list == NULL){
-        printf("could no resolve pipe");
-        continue;
+    if (!strchr(line, '\n') && !feof(stdin)) {
+      int ch;
+      while ((ch = getchar()) != '\n' && ch != EOF) {
       }
+    }
+    line[strcspn(line, "\r\n")] = '\0';
 
-      char* pipe_resolved_path_1 = resolve_path(command_list[0][0]);
-      char* pipe_resolved_path_2 = resolve_path(command_list[1][0]);
-
-      if (pipe_resolved_path_1 != NULL) {
-        printf("Resolved path: %s\n", pipe_resolved_path_1);
-      }
-
-      if (pipe_resolved_path_2 != NULL) {
-        printf("Resolved path: %s\n", pipe_resolved_path_2);
-      }
-
-      for (int i = 0; command_list[0][i] != NULL; i++) {
-        printf("command_list[0][%d] = %s\n", i, command_list[0][i]);
-      }
-
-      for (int i = 0; command_list[1][i] != NULL; i++) {
-        printf("command_list[1][%d] = %s\n", i, command_list[1][i]);
-      }
-
-      execute_pipe(pipe_resolved_path_1,command_list[0],pipe_resolved_path_2,command_list[1]);
-
-      free(pipe_resolved_path_1);
-      free(pipe_resolved_path_2);
-      free(command_list);
-
+    OperatorList* operators = get_operators(line);
+    if (!operators) {
+      fprintf(stderr, "Could not parse command\n");
       continue;
     }
 
+    AstNode* root = getAst(operators, line, 0, strlen(line));
 
-    char *resolved_path = resolve_path(tokens[0]);
-    if (resolved_path != NULL) {
-      printf("Resolved path: %s\n", resolved_path);
-
-      execute_command(resolved_path, tokens);
-
-      free(resolved_path);
+    if (!root) {
+      if (line[0] != '\0')
+        fprintf(stderr, "Syntax error\n");
     } else {
-      printf("Command not found: %s\n", tokens[0]);
+      (void)resolve_ast(root);
+      free_ast(root);
     }
 
-    free(tokens);
-  }
+    free_operator_list(operators);
 
-  return 0;
+    if (shell_exit_requested()) {
+      return shell_exit_status();
+    }
+  }
+  return shell_exit_status();
 }

@@ -1,91 +1,123 @@
-/*
-    Valid Command, Valid ARGS -> Return Absolute bin
-*/
-#include<string.h>
-#include<stdlib.h>
-#include<unistd.h>
-#include<stdio.h>
+#include "resolver.h"
+
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "builtins.h"
+#include "execute.h"
 #include "parser.h"
+#include "process_manager.h"
 
-char* resolve_path(char* command){
-    // this function will return the absolute path of the command if it is valid
-    // if not it will return NULL
-    if (command == NULL || command[0] == '\0'){
-        return NULL;
-    }
-
-    if(strchr(command,'/') != NULL){
-        // command contains a slash, so it is a path
-        if (access(command,X_OK) == 0){
-            return strdup(command);
-        } else {
-            return NULL;
-        }
-    }
-
-    char* path = getenv("PATH");
-    char* path_copy = strdup(path);
-    char* token = strtok(path_copy,":");
-    while (token != NULL){
-        char* full_path = malloc(strlen(token) + strlen(command) + 2);
-        sprintf(full_path,"%s/%s",token,command);
-        if (access(full_path,X_OK) == 0){
-            free(path_copy);
-            return full_path;
-        }
-
-        free(full_path);
-        token = strtok(NULL,":");
-    }
-    free(path_copy);
+char* resolve_path(const char* command) {
+  if (!command || !*command)
     return NULL;
+  if (strchr(command, '/'))
+    return access(command, X_OK) == 0 ? strdup(command) : NULL;
+
+  const char* path = getenv("PATH");
+  if (!path)
+    return NULL;
+  const char* part = path;
+  while (1) {
+    const char* end = strchr(part, ':');
+    size_t dir_len = end ? (size_t)(end - part) : strlen(part);
+    size_t needed = dir_len + strlen(command) + 2;
+    char* candidate = malloc(needed);
+    if (!candidate)
+      return NULL;
+    if (dir_len == 0)
+      snprintf(candidate, needed, "./%s", command);
+    else
+      snprintf(candidate, needed, "%.*s/%s", (int)dir_len, part, command);
+    if (access(candidate, X_OK) == 0)
+      return candidate;
+    free(candidate);
+    if (!end)
+      break;
+    part = end + 1;
+  }
+  return NULL;
 }
-int resolve_logical_or(char argv[]) {
-    for (int i = 0; argv[i] != '\0'; i++) {
-        if (argv[i] == '|' && argv[i + 1] == '|') {
-            return i;
-        }
+
+int resolve_ast(const AstNode* root) {
+  if (!root)
+    return -1;
+
+  switch (root->type) {
+    case OP_COMMAND: {
+      if (strcmp(root->argv[0], "exit") == 0) {
+        return builtin_exit(root->argv);
+      } else if (strcmp(root->argv[0], "ulimit") == 0) {
+        return builtin_ulimit(root->argv);
+      } else if (strcmp(root->argv[0], "cd") == 0) {
+        return builtin_cd(root->argv);
+      }
+
+      char* path = resolve_path(root->argv[0]);
+      if (!path) {
+        printf("Command not found\n");
+        return 127;
+      }
+      int status = execute_command(path, root->argv);
+      free(path);
+      return status;
     }
-    return 0;
-}
+    case OP_AND: {
+      int status = resolve_ast(root->left);
 
-int resolve_logical_and(char argv[]) {
-    for (int i = 0; argv[i] != '\0'; i++) {
-        if (argv[i] == '&' && argv[i + 1] == '&') {
-            return i;
-        }
+      if (shell_exit_requested())
+        return shell_exit_status();
+      if (status != 0)
+        return status;
+
+      status = resolve_ast(root->right);
+      return shell_exit_requested() ? shell_exit_status() : status;
     }
-    return 0;
-}
-//takes a array
+    case OP_OR: {
+      int status = resolve_ast(root->left);
 
-char*** resolve_pipe(char** argv){
+      if (shell_exit_requested())
+        return shell_exit_status();
+      if (status == 0)
+        return status;
 
-    int idx_pipe =  is_pipe(argv);
-
-    if (idx_pipe == -1)
-        return NULL;
-
-    // suport max 2 processes in the pipe - test pourposes
-    char*** comands_list = malloc(3 * sizeof(*comands_list));
-
-    for (int i=0; i < 2; i ++){
-        comands_list[i] = malloc(5 * sizeof(*comands_list[i]));
+      status = resolve_ast(root->right);
+      return shell_exit_requested() ? shell_exit_status() : status;
     }
+    case OP_SEQUENCE: {
+      (void)resolve_ast(root->left);
 
-    int n_c = 0;
-    int poss = 0;
-
-    for(int i = 0; argv[i] != NULL; i++){
-        if (idx_pipe == i) {
-            comands_list[n_c][poss] = NULL;
-            n_c ++;
-            poss = 0;
-            continue;
-        }
-        comands_list[n_c][poss++] = argv[i];
+      if (shell_exit_requested())
+        return shell_exit_status();
+      int status = resolve_ast(root->right);
+      return shell_exit_requested() ? shell_exit_status() : status;
     }
+    case OP_BACKGROUND: {
+      sigset_t block, old;
+      sigemptyset(&block);
+      sigaddset(&block, SIGCHLD);
+      sigprocmask(SIG_BLOCK, &block, &old);
 
-    return comands_list;
+      pid_t pid = fork();
+      if (pid < 0) {
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        perror("fork");
+        return -1;
+      }
+      if (pid == 0) {
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        signal(SIGCHLD, SIG_DFL);
+        int status = resolve_ast(root->left);
+        _exit(status);
+      }
 
+      job_register(pid);
+      sigprocmask(SIG_SETMASK, &old, NULL);
+      return 0;
+    }
+  }
+  return -1;
 }
