@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - lab-vtsh
   pull_request:
     paths:
       - 'lab/vtsh/**'
@@ -45,5 +46,5 @@ jobs:
             clang-tidy -p ./build {} \;
 
       - name: Test
-        working-directory: ./lab/vtsh/test
-        run: python3 -m unittest discover
+        working-directory: ./lab/vtsh/build
+        run: python3 -m unittest discover -s ../test -p "test_*.py" -v
