@@ -1,0 +1,10 @@
+# secretos (NUNCA commitear)
+.env
+
+# artefactos generados por las pruebas
+vtfs.db
+vtfs.db-*
+test
+test_http
+*.o
+__pycache__/

@@ -3,6 +3,8 @@
 *.mod.o.cmd
 *.ko.cmd
 *.o.cmd
+*.d
+*.o.d
 *.ko
 *.mod
 *.mod.c

@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""Servidor mínimo de VTFS (parte 10) — guarda en PostgreSQL/Supabase.
+
+Contrato de red, idéntico a ../source/http.c (vtfs_http_call):
+
+    GET /api/<method>?token=<token>&<param>=<value>&...
+
+    HTTP/1.1 200 OK
+    Content-Length: N
+    <int64 little-endian: 0 = OK, >0 = error de API><N-8 bytes de payload>
+
+Storage:
+  * Si hay DATABASE_URL (recomendado, Supabase): psycopg3 -> PostgreSQL.
+  * Si no: SQLite local (vtfs.db) para probar sin credenciales.
+
+Arrancar:
+    export DATABASE_URL='postgresql://postgres:[PASS]@db.[REF].supabase.co:5432/postgres'
+    python3 server.py
+"""
+
+import datetime
+import json
+import os
+import re
+import sqlite3
+import struct
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+HOST = os.environ.get("VTFS_HOST", "127.0.0.1")
+PORT = int(os.environ.get("VTFS_PORT", "8080"))
+DATABASE_URL = os.environ.get("DATABASE_URL")
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vtfs.db")
+ADMIN_TOKEN = os.environ.get("VTFS_ADMIN_TOKEN")
+ALLOW_WRITE_QUERIES = os.environ.get("VTFS_ALLOW_WRITE_QUERIES") == "1"
+ADMIN_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "admin.html")
+
+# Consola: historial en memoria (se reinicia al arrancar el proceso).
+LOG_BUFFER = deque(maxlen=500)
+REQ_BUFFER = deque(maxlen=500)
+LOG_SEQ = 0
+REQ_SEQ = 0
+
+
+def timestamp():
+    return datetime.datetime.now().strftime("%H:%M:%S")
+
+
+def log_line(text):
+    global LOG_SEQ
+    LOG_SEQ += 1
+    line = f"[{timestamp()}] {text}"
+    LOG_BUFFER.append({"id": LOG_SEQ, "time": timestamp(), "text": line})
+    print(line, flush=True)
+
+
+def jsonable(value):
+    """Convierte BLOB/BYTEA a algo serializable en JSON."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        b = bytes(value)
+        return {"hex": b.hex(), "len": len(b)}
+    try:
+        json.dumps(value)
+        return value
+    except (TypeError, ValueError):
+        return str(value)
+
+S_IFDIR = 0o040000
+S_IFREG = 0o100000
+MODE_DIR = S_IFDIR | 0o777  # 16895
+MODE_REG = S_IFREG | 0o777  # 33279
+ROOT_INO = 1000
+
+# Códigos positivos devueltos dentro del int64 (el kernel los mapea a errno).
+OK = 0
+EEXIST = 1
+ENOENT = 2
+EINVAL = 3
+EISDIR = 5
+ENOTDIR = 6
+ENOTEMPTY = 7
+
+USING_POSTGRES = bool(DATABASE_URL)
+
+
+class _Cursor:
+    """Envuelve el cursor para que la API sea igual en ambos backends."""
+
+    def __init__(self, cur):
+        self._cur = cur
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+
+class _Connection:
+    """Adapta `?` -> `%s` y expone execute()/commit()/with para los dos motores."""
+
+    def __init__(self, conn, postgres):
+        self.conn = conn
+        self.postgres = postgres
+
+    def execute(self, sql, params=()):
+        if self.postgres:
+            sql = sql.replace("?", "%s")
+        return _Cursor(self.conn.execute(sql, params))
+
+    def commit(self):
+        self.conn.commit()
+
+    def __enter__(self):
+        self.conn.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self.conn.__exit__(*exc)
+
+
+if USING_POSTGRES:
+    import psycopg
+    from psycopg.rows import dict_row
+
+    print("Storage: PostgreSQL/Supabase", flush=True)
+    conn = _Connection(
+        psycopg.connect(DATABASE_URL, row_factory=dict_row), True
+    )
+    blob_type = "BYTEA"
+else:
+    print(f"Storage: SQLite local ({DB_PATH})", flush=True)
+    raw = sqlite3.connect(DB_PATH, check_same_thread=False)
+    raw.row_factory = sqlite3.Row
+    raw.execute("PRAGMA journal_mode=WAL")
+    conn = _Connection(raw, False)
+    blob_type = "BLOB"
+
+lock = threading.Lock()
+
+DDL = [
+    f"""CREATE TABLE IF NOT EXISTS inodes (
+            token TEXT NOT NULL,
+            ino   INTEGER NOT NULL,
+            mode  INTEGER NOT NULL,
+            size  INTEGER NOT NULL DEFAULT 0,
+            nlink INTEGER NOT NULL DEFAULT 1,
+            data  {blob_type} NOT NULL,
+            PRIMARY KEY (token, ino)
+        )""",
+    """CREATE TABLE IF NOT EXISTS dentries (
+            token  TEXT NOT NULL,
+            parent INTEGER NOT NULL,
+            name   TEXT NOT NULL,
+            ino    INTEGER NOT NULL,
+            PRIMARY KEY (token, parent, name)
+        )""",
+    """CREATE TABLE IF NOT EXISTS meta (
+            token    TEXT PRIMARY KEY,
+            next_ino INTEGER NOT NULL
+        )""",
+]
+
+if USING_POSTGRES:
+    with conn:
+        for stmt in DDL:
+            conn.execute(stmt)
+else:
+    conn.conn.executescript(";\n".join(DDL))
+
+
+def p(q, name, default=""):
+    return q.get(name, [default])[0]
+
+
+def pi(q, name, default=None):
+    try:
+        return int(p(q, name))
+    except (ValueError, TypeError):
+        return default
+
+
+def ensure_token(tok):
+    """Primera petición de un token: crea raíz (ino 1000) y contador."""
+    if conn.execute("SELECT 1 FROM meta WHERE token=?", (tok,)).fetchone() is None:
+        with conn:
+            conn.execute("INSERT INTO meta VALUES (?, ?)", (tok, 101))
+            conn.execute(
+                "INSERT INTO inodes(token,ino,mode,size,nlink,data) "
+                "VALUES (?,?,?,0,1,?)",
+                (tok, ROOT_INO, MODE_DIR, b""),
+            )
+
+
+def get_inode(tok, ino):
+    return conn.execute(
+        "SELECT * FROM inodes WHERE token=? AND ino=?", (tok, ino)
+    ).fetchone()
+
+
+def get_dentry(tok, parent, name):
+    return conn.execute(
+        "SELECT * FROM dentries WHERE token=? AND parent=? AND name=?",
+        (tok, parent, name),
+    ).fetchone()
+
+
+def alloc_ino(tok):
+    ino = conn.execute("SELECT next_ino FROM meta WHERE token=?", (tok,)).fetchone()[0]
+    conn.execute("UPDATE meta SET next_ino=? WHERE token=?", (ino + 1, tok))
+    return ino
+
+
+def is_dir(inode):
+    return inode is not None and (inode["mode"] & 0o170000) == S_IFDIR
+
+
+def is_reg(inode):
+    return inode is not None and (inode["mode"] & 0o170000) == S_IFREG
+
+
+def m_list(tok, q):
+    parent = pi(q, "parent")
+    if not is_dir(get_inode(tok, parent)):
+        return ENOTDIR, b""
+    rows = conn.execute(
+        "SELECT d.ino, i.mode, i.size, d.name FROM dentries d "
+        "JOIN inodes i ON i.token=d.token AND i.ino=d.ino "
+        "WHERE d.token=? AND d.parent=? ORDER BY d.ino",
+        (tok, parent),
+    ).fetchall()
+    payload = "".join(f"{r['ino']} {r['mode']} {r['size']} {r['name']}\n" for r in rows)
+    return OK, payload.encode("latin-1")
+
+
+def m_lookup(tok, q):
+    parent, name = pi(q, "parent"), p(q, "name")
+    d = get_dentry(tok, parent, name)
+    if d is None:
+        return ENOENT, b""
+    i = get_inode(tok, d["ino"])
+    if i is None:
+        return ENOENT, b""
+    return OK, f"{i['ino']} {i['mode']} {i['size']}\n".encode()
+
+
+def m_create(tok, q):
+    parent, name = pi(q, "parent"), p(q, "name")
+    if not is_dir(get_inode(tok, parent)):
+        return ENOTDIR, b""
+    if get_dentry(tok, parent, name):
+        return EEXIST, b""
+    mode = pi(q, "mode", MODE_REG)
+    ino = alloc_ino(tok)
+    with conn:
+        conn.execute(
+            "INSERT INTO inodes(token,ino,mode,size,nlink,data) VALUES (?,?,?,0,1,?)",
+            (tok, ino, mode, b""),
+        )
+        conn.execute(
+            "INSERT INTO dentries(token,parent,name,ino) VALUES (?,?,?,?)",
+            (tok, parent, name, ino),
+        )
+    return OK, str(ino).encode()
+
+
+def m_mkdir(tok, q):
+    code, payload = m_create(tok, q)
+    if code == OK:
+        ino = int(payload)
+        with conn:
+            conn.execute(
+                "UPDATE inodes SET mode=? WHERE token=? AND ino=?",
+                (MODE_DIR, tok, ino),
+            )
+        return OK, payload
+    return code, payload
+
+
+def m_unlink(tok, q):
+    parent, name = pi(q, "parent"), p(q, "name")
+    d = get_dentry(tok, parent, name)
+    if d is None:
+        return ENOENT, b""
+    i = get_inode(tok, d["ino"])
+    if is_dir(i):
+        return EISDIR, b""
+    with conn:
+        conn.execute(
+            "DELETE FROM dentries WHERE token=? AND parent=? AND name=?",
+            (tok, parent, name),
+        )
+        if i["nlink"] <= 1:
+            conn.execute("DELETE FROM inodes WHERE token=? AND ino=?", (tok, d["ino"]))
+        else:
+            conn.execute(
+                "UPDATE inodes SET nlink=nlink-1 WHERE token=? AND ino=?",
+                (tok, d["ino"]),
+            )
+    return OK, b""
+
+
+def m_rmdir(tok, q):
+    parent, name = pi(q, "parent"), p(q, "name")
+    d = get_dentry(tok, parent, name)
+    if d is None:
+        return ENOENT, b""
+    if not is_dir(get_inode(tok, d["ino"])):
+        return ENOTDIR, b""
+    if conn.execute(
+        "SELECT 1 FROM dentries WHERE token=? AND parent=? LIMIT 1", (tok, d["ino"])
+    ).fetchone():
+        return ENOTEMPTY, b""
+    with conn:
+        conn.execute(
+            "DELETE FROM dentries WHERE token=? AND parent=? AND name=?",
+            (tok, parent, name),
+        )
+        conn.execute("DELETE FROM inodes WHERE token=? AND ino=?", (tok, d["ino"]))
+    return OK, b""
+
+
+def m_write(tok, q):
+    ino, off, length = pi(q, "ino"), pi(q, "offset", 0), pi(q, "len", 0)
+    i = get_inode(tok, ino)
+    if not is_reg(i):
+        return ENOENT, b""
+    # parse_qs con latin-1 hace round-trip exacto de %XX -> byte.
+    blob = p(q, "data").encode("latin-1")[:length]
+    blob += b"\0" * (length - len(blob))
+    old = bytes(i["data"])
+    if off > len(old):
+        old += b"\0" * (off - len(old))
+    new = old[:off] + blob + old[off + length:]
+    with conn:
+        conn.execute(
+            "UPDATE inodes SET data=?, size=? WHERE token=? AND ino=?",
+            (new, len(new), tok, ino),
+        )
+    return OK, b""
+
+
+def m_read(tok, q):
+    ino, off, length = pi(q, "ino"), pi(q, "offset", 0), pi(q, "len", 0)
+    i = get_inode(tok, ino)
+    if not is_reg(i):
+        return ENOENT, b""
+    return OK, bytes(i["data"])[off:off + length]
+
+
+def m_truncate(tok, q):
+    ino, size = pi(q, "ino"), pi(q, "size", 0)
+    i = get_inode(tok, ino)
+    if not is_reg(i):
+        return ENOENT, b""
+    old = bytes(i["data"])
+    new = old[:size] + b"\0" * max(0, size - len(old))
+    with conn:
+        conn.execute(
+            "UPDATE inodes SET data=?, size=? WHERE token=? AND ino=?",
+            (new, size, tok, ino),
+        )
+    return OK, b""
+
+
+def m_link(tok, q):
+    parent, name, ino = pi(q, "parent"), p(q, "name"), pi(q, "ino")
+    i = get_inode(tok, ino)
+    # El enunciado: hard links solo para archivos regulares.
+    if not is_reg(i):
+        return EISDIR, b""
+    if not is_dir(get_inode(tok, parent)):
+        return ENOTDIR, b""
+    if get_dentry(tok, parent, name):
+        return EEXIST, b""
+    with conn:
+        conn.execute(
+            "INSERT INTO dentries(token,parent,name,ino) VALUES (?,?,?,?)",
+            (tok, parent, name, ino),
+        )
+        conn.execute(
+            "UPDATE inodes SET nlink=nlink+1 WHERE token=? AND ino=?", (tok, ino)
+        )
+    return OK, str(ino).encode()
+
+
+def m_flush(tok, q):
+    """Para .fsync: confirma la transacción pendiente."""
+    conn.commit()
+    return OK, b""
+
+
+def m_reset(tok, q):
+    """Solo para tests: borra todo el estado del token."""
+    with conn:
+        conn.execute("DELETE FROM dentries WHERE token=?", (tok,))
+        conn.execute("DELETE FROM inodes WHERE token=?", (tok,))
+        conn.execute("DELETE FROM meta WHERE token=?", (tok,))
+    ensure_token(tok)
+    return OK, b""
+
+
+METHODS = {
+    "list": m_list,
+    "lookup": m_lookup,
+    "create": m_create,
+    "mkdir": m_mkdir,
+    "unlink": m_unlink,
+    "rmdir": m_rmdir,
+    "write": m_write,
+    "read": m_read,
+    "truncate": m_truncate,
+    "link": m_link,
+    "flush": m_flush,
+    "reset": m_reset,  # helper de test, no lo llama el kernel
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    # ----------respuestas y autenticación de la consola----------
+    def send_bytes(self, body, ctype="application/octet-stream", code=200):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_json(self, obj, code=200):
+        self.send_bytes(json.dumps(obj).encode(), "application/json", code)
+
+    def admin_ok(self, q):
+        supplied = self.headers.get("X-Admin-Token") or p(q, "admin_token")
+        if not ADMIN_TOKEN:
+            self.send_json({"error": "define VTFS_ADMIN_TOKEN para usar la consola"}, 403)
+            return False
+        if supplied != ADMIN_TOKEN:
+            self.send_json({"error": "token de administrador inválido"}, 403)
+            return False
+        return True
+
+    # ----------API del filesystem (la que usa http.c)----------
+    def do_GET(self):
+        global REQ_SEQ
+        start = time.monotonic()
+        u = urlparse(self.path)
+        # latin-1: %XX -> byte exacto (necesario para datos binarios/ASCII).
+        q = parse_qs(u.query, keep_blank_values=True, encoding="latin-1")
+
+        # --- consola de administración ---
+        if u.path == "/admin":
+            if self.admin_ok(q):
+                try:
+                    with open(ADMIN_HTML, "rb") as f:
+                        html = f.read()
+                    self.send_bytes(html, "text/html; charset=utf-8")
+                except OSError as exc:
+                    self.send_json({"error": str(exc)}, 500)
+            return
+        if u.path == "/admin/api/logs":
+            if self.admin_ok(q):
+                since = int(p(q, "since", "0") or 0)
+                self.send_json({
+                    "next": LOG_SEQ,
+                    "lines": [e for e in LOG_BUFFER if e["id"] > since],
+                })
+            return
+        if u.path == "/admin/api/requests":
+            if self.admin_ok(q):
+                since = int(p(q, "since", "0") or 0)
+                self.send_json({
+                    "next": REQ_SEQ,
+                    "rows": [e for e in REQ_BUFFER if e["id"] > since],
+                })
+            return
+
+        # --- API normal ---
+        method = "?"
+        try:
+            parts = u.path.split("/")
+            method = parts[2] if len(parts) > 2 else ""
+            tok = p(q, "token")
+            if not tok or method not in METHODS:
+                code, payload = EINVAL, b""
+            else:
+                with lock:
+                    ensure_token(tok)
+                    try:
+                        code, payload = METHODS[method](tok, q)
+                    except Exception as exc:  # siempre dentro del contrato
+                        code, payload = EINVAL, str(exc).encode("latin-1")[:256]
+        except Exception as exc:
+            code, payload = EINVAL, str(exc).encode("latin-1")[:256]
+
+        self.send_bytes(struct.pack("<q", code) + payload)
+        ms = round((time.monotonic() - start) * 1000, 1)
+        REQ_SEQ += 1
+        REQ_BUFFER.append({
+            "id": REQ_SEQ, "time": timestamp(), "ip": self.client_address[0],
+            "method": method, "path": u.path, "code": code,
+            "bytes": len(payload), "ms": ms,
+        })
+        log_line(f"{method} {u.path} -> {code} ({len(payload)} B, {ms} ms)")
+
+    # ----------consola: ejecutar SQL----------
+    def do_POST(self):
+        u = urlparse(self.path)
+        if u.path != "/admin/api/query":
+            self.send_json({"error": "no encontrado"}, 404)
+            return
+        q = parse_qs(u.query, keep_blank_values=True, encoding="latin-1")
+        if not self.admin_ok(q):
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"),
+                        keep_blank_values=True)
+        sql = form.get("sql", [""])[0].strip()
+        if not sql:
+            self.send_json({"error": "falta sql"}, 400)
+            return
+        # Por defecto solo SELECT; para escribir: VTFS_ALLOW_WRITE_QUERIES=1.
+        clean = re.sub(r"^\s*(--[^\n]*\n\s*|/\*.*?\*/\s*)*", "", sql, flags=re.S).lstrip()
+        if not clean.lower().startswith("select") and not ALLOW_WRITE_QUERIES:
+            self.send_json({"error": "solo SELECT; activa VTFS_ALLOW_WRITE_QUERIES=1 para escribir"}, 403)
+            return
+        try:
+            with lock:
+                cur = conn.conn.execute(sql)  # SQL literal: sin traducir '?'
+                if cur.description:
+                    cols = [d[0] for d in cur.description]
+                    rows = []
+                    for r in cur.fetchall():
+                        vals = [r[c] for c in cols] if isinstance(r, dict) else list(r)
+                        rows.append({c: jsonable(v) for c, v in zip(cols, vals)})
+                    conn.commit()  # cerrar transacción de lectura
+                    self.send_json({"columns": cols, "rows": rows, "count": len(rows)})
+                else:
+                    conn.commit()
+                    self.send_json({"ok": True, "rowcount": cur.rowcount})
+            log_line(f"SQL: {sql[:120]}")
+        except Exception as exc:
+            self.send_json({"error": str(exc)}, 400)
+            log_line(f"SQL ERROR: {exc}")
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+if __name__ == "__main__":
+    log_line(f"VTFS server en http://{HOST}:{PORT}")
+    log_line("Storage: " + ("PostgreSQL/Supabase" if USING_POSTGRES
+                            else f"SQLite local ({DB_PATH})"))
+    log_line("Consola: " + ("/admin (protegida por VTFS_ADMIN_TOKEN)"
+                            if ADMIN_TOKEN else "DESACTIVADA (define VTFS_ADMIN_TOKEN)"))
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

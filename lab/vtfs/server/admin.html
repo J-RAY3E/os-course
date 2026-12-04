@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>VTFS · consola</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+         background:#11151c; color:#d6deeb; }
+  header { padding:12px 18px; background:#1b2230; border-bottom:1px solid #2c384a;
+           display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; color:#82aaff; }
+  input, textarea, button { font:inherit; }
+  input, textarea { background:#0d1117; color:#d6deeb; border:1px solid #33415c;
+                    border-radius:4px; padding:6px 8px; }
+  button { background:#2b6cb0; color:#fff; border:0; border-radius:4px;
+           padding:6px 14px; cursor:pointer; }
+  button:hover { background:#3182ce; }
+  nav { padding:8px 18px 0; }
+  nav button { background:transparent; color:#8f9bb3; border-bottom:2px solid transparent;
+               border-radius:0; padding:6px 12px; }
+  nav button.act { color:#82aaff; border-bottom-color:#82aaff; }
+  main { padding:14px 18px 30px; }
+  section { display:none; }
+  section.act { display:block; }
+  pre { background:#0d1117; border:1px solid #33415c; border-radius:4px;
+        padding:10px; height:60vh; overflow:auto; white-space:pre-wrap; }
+  table { border-collapse:collapse; width:100%; background:#0d1117; }
+  th, td { border:1px solid #2c384a; padding:5px 8px; text-align:left;
+           max-width:520px; overflow:hidden; text-overflow:ellipsis; }
+  th { background:#1b2230; color:#82aaff; }
+  .wrap { height:60vh; overflow:auto; border:1px solid #33415c; border-radius:4px; }
+  textarea { width:100%; height:90px; resize:vertical; }
+  .bar { display:flex; gap:8px; margin:8px 0; align-items:center; }
+  .err { color:#ff6b6b; }
+  small { color:#7f8ba3; }
+</style>
+</head>
+<body>
+<header>
+  <h1>VTFS · consola</h1>
+  <label>token admin <input id="tok" type="password" placeholder="VTFS_ADMIN_TOKEN" size="24"></label>
+  <button onclick="saveToken()">Guardar</button>
+  <span id="status" class="err"></span>
+</header>
+<nav>
+  <button id="t-logs" class="act" onclick="tab('logs')">Logs</button>
+  <button id="t-req" onclick="tab('req')">Peticiones</button>
+  <button id="t-sql" onclick="tab('sql')">Consultas SQL</button>
+</nav>
+<main>
+  <section id="s-logs" class="act">
+    <div class="bar"><button onclick="clearLogs()">Limpiar vista</button>
+      <small>actualización automática cada 2 s</small></div>
+    <pre id="logs"></pre>
+  </section>
+
+  <section id="s-req">
+    <div class="bar"><small>últimas peticiones atendidas por el servidor</small></div>
+    <div class="wrap"><table>
+      <thead><tr><th>#</th><th>hora</th><th>IP</th><th>método</th><th>path</th>
+                  <th>código</th><th>bytes</th><th>ms</th></tr></thead>
+      <tbody id="req"></tbody>
+    </table></div>
+  </section>
+
+  <section id="s-sql">
+    <div class="bar"><textarea id="sql">SELECT token, ino, mode, size, nlink FROM inodes ORDER BY token, ino;</textarea>
+      <button onclick="runSql()">Ejecutar</button></div>
+    <small>Por defecto solo SELECT. Para INSERT/UPDATE/DELETE: VTFS_ALLOW_WRITE_QUERIES=1</small>
+    <div id="sqlerr" class="err"></div>
+    <div class="wrap"><table><thead id="sqlhead"></thead><tbody id="sqlbody"></tbody></table></div>
+  </section>
+</main>
+<script>
+const tok = document.getElementById('tok');
+tok.value = localStorage.getItem('vtfsAdmin') || '';
+function saveToken(){ localStorage.setItem('vtfsAdmin', tok.value); }
+function headers(){ return {'X-Admin-Token': tok.value}; }
+function status(msg){ document.getElementById('status').textContent = msg || ''; }
+
+function tab(name){
+  ['logs','req','sql'].forEach(n => {
+    document.getElementById('s-'+n).classList.toggle('act', n===name);
+    document.getElementById('t-'+(n==='req'?'req':n)).classList.toggle('act', n===name);
+  });
+}
+
+let sinceLog = 0, sinceReq = 0;
+async function poll(url, since){
+  const r = await fetch(url+'?since='+since, {headers:headers()});
+  if(!r.ok) throw new Error('HTTP '+r.status+' '+(await r.text()).slice(0,120));
+  return r.json();
+}
+async function tick(){
+  try{
+    const l = await poll('/admin/api/logs', sinceLog);
+    if(l.lines.length){
+      document.getElementById('logs').insertAdjacentText('beforeend',
+        l.lines.map(x=>x.text).join('\n')+'\n');
+      sinceLog = l.next;
+      const p = document.getElementById('logs'); p.scrollTop = p.scrollHeight;
+    }
+    const r = await poll('/admin/api/requests', sinceReq);
+    if(r.rows.length){
+      const tb = document.getElementById('req');
+      r.rows.forEach(x => tb.insertAdjacentHTML('beforeend',
+        `<tr><td>${x.id}</td><td>${x.time}</td><td>${x.ip}</td><td>${x.method}</td>`+
+        `<td>${x.path}</td><td>${x.code}</td><td>${x.bytes}</td><td>${x.ms}</td></tr>`));
+      sinceReq = r.next;
+    }
+    status('');
+  }catch(e){ status(e.message); }
+}
+function clearLogs(){ document.getElementById('logs').textContent=''; }
+setInterval(tick, 2000); tick();
+
+async function runSql(){
+  const sql = document.getElementById('sql').value;
+  document.getElementById('sqlerr').textContent='';
+  const body = new URLSearchParams({sql});
+  try{
+    const r = await fetch('/admin/api/query', {method:'POST', headers:headers(), body});
+    const data = await r.json();
+    if(!r.ok) throw new Error(data.error || r.status);
+    if(data.error){ document.getElementById('sqlerr').textContent=data.error; return; }
+    const head = document.getElementById('sqlhead');
+    const bodyT = document.getElementById('sqlbody');
+    head.innerHTML=''; bodyT.innerHTML='';
+    if(data.columns){
+      head.innerHTML='<tr>'+data.columns.map(c=>`<th>${c}</th>`).join('')+'</tr>';
+      data.rows.forEach(row => bodyT.insertAdjacentHTML('beforeend',
+        '<tr>'+data.columns.map(c=>`<td>${JSON.stringify(row[c])}</td>`).join('')+'</tr>'));
+    } else {
+      bodyT.innerHTML=`<tr><td>OK · ${data.rowcount} filas afectadas</td></tr>`;
+    }
+  }catch(e){ document.getElementById('sqlerr').textContent=e.message; }
+}
+</script>
+</body>
+</html>
