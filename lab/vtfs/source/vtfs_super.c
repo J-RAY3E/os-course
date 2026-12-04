@@ -32,7 +32,7 @@ struct vtfs_object* vtfs_seed_object(
     size_t size
 ) {
   struct vtfs_fs_info* info = VTFS_SB(sb);
-  struct vtfs_name* nm = kzalloc(sizeof(*name), GFP_KERNEL);
+  struct vtfs_name* nm = kzalloc(sizeof(*nm), GFP_KERNEL);
   struct vtfs_object* obj = kzalloc(sizeof(*obj), GFP_KERNEL);
 
   if (!obj || !name)
