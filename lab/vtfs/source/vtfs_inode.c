@@ -1,3 +1,4 @@
+#include "http.h"
 #include "vtfs.h"
 
 // inode operations
@@ -6,38 +7,39 @@ static struct dentry* vtfs_lookup(
 ) {
   // dos cosas inode del directorio  y  dentry  del objeto que se esta buscando dir/file
   struct vtfs_fs_info* info = VTFS_SB(parent_inode->i_sb);
-  struct vtfs_name* name = NULL;
-  struct vtfs_object* obj = NULL;
+
+  // variables for http implementation
+  char resp[64];
+  char parent_str[32];
+  char encoded[3 * VTFS_NAME_MAX + 1];
+  int64_t code;
+  u64 ino  = 0;
+  u64 mode = 0;
+  u64 size = 0;
   struct inode* new_inode = NULL;
-  bool found = false;
 
-  mutex_lock(&info->lock);
-  list_for_each_entry(name, &info->names, list) {
-    if (parent_inode->i_ino == name->parent && !strcmp(name->name, child_dentry->d_name.name)) {
-      found = true;
-      break;
-    }
-  }
+  snprintf(parent_str, sizeof(parent_str),"%lu",(unsigned long)parent_inode->i_ino);
+  encode((const char *)child_dentry->d_name.name,encoded);
+  
+  code = vtfs_http_call(info->token, "lookup", resp, sizeof(resp), 4,
+                "parent", parent_str,
+                "name", encoded     
+  );
 
-  if (!found) {
-    mutex_unlock(&info->lock);
+  if(code != 0 )
     return NULL;
-  }
 
-  list_for_each_entry(obj, &info->objects, list) {
-    if (name->target == obj->ino) {
-      new_inode = vtfs_get_inode(parent_inode->i_sb, NULL, obj->mode, obj->ino);
-      if (new_inode)
-        new_inode->i_size = obj->size;
+  // vtfs_http_call ya extrajo el int64: resp contiene SOLO el payload <QQQ>
+  memcpy(&ino, resp, 8);
+  memcpy(&mode, resp + 8, 8);
+  memcpy(&size, resp + 16, 8);
+  
+  new_inode = vtfs_get_inode(parent_inode->i_sb, NULL, mode,ino);
 
-      break;
-    }
-  }
-
-  mutex_unlock(&info->lock);
-
-  if (new_inode)
+  if (new_inode){
+    new_inode->i_size = size;
     d_add(child_dentry, new_inode);
+  }
 
   return NULL;
 }
@@ -50,40 +52,45 @@ static int vtfs_create(
     bool excl
 ) {
   struct vtfs_fs_info* info = VTFS_SB(parent_inode->i_sb);
-  struct vtfs_object* obj;
-  struct vtfs_name* name;
   struct inode* new_inode;
+
+  char resp[32];
+  char parent_str[32];
+  char mode_str[32];
+  char encoded[3 * VTFS_NAME_MAX + 1];
+  u64 ino = 0;
+  int64_t code = 0;
 
   (void)idmap;
   (void)excl;
 
-  name = kzalloc(sizeof(*name), GFP_KERNEL);
-  obj = kzalloc(sizeof(*obj), GFP_KERNEL);
 
-  if (!obj || !name)
-    return -ENOMEM;
+  snprintf(parent_str,sizeof(parent_str),"%lu",(unsigned long)parent_inode->i_ino);
+  snprintf(mode_str,sizeof(mode_str),"%lu",(unsigned long)mode);
 
-  strscpy(name->name, child_dentry->d_name.name, sizeof(name->name));
-  name->parent = parent_inode->i_ino;
-  obj->mode = mode | S_IFREG;
+  encode((const char *)child_dentry->d_name.name,encoded);
+
+  code = vtfs_http_call(info->token,"mkdir", resp, sizeof(resp), 4,
+                        "name",encoded,
+                        "parent",parent_str,
+                        "mode",mode_str
+  );
+  
+  if(code != 0)
+    return 0;
+
+  memcpy(&ino, resp, sizeof(ino)); /* payload = <Q> ino */
 
   mutex_lock(&info->lock);
 
-  name->target = info->next_ino;
-  obj->ino = info->next_ino++;
-
-  new_inode = vtfs_get_inode(parent_inode->i_sb, NULL, obj->mode, obj->ino);
+  new_inode = vtfs_get_inode(parent_inode->i_sb, NULL, mode, ino);
 
   if (!new_inode) {
     mutex_unlock(&info->lock);
     return -ENOMEM;
   }
 
-  list_add_tail(&name->list, &info->names);
-  list_add_tail(&obj->list, &info->objects);
-
   new_inode->i_size = 0;
-
   mutex_unlock(&info->lock);
 
   d_add(child_dentry, new_inode);
@@ -94,7 +101,14 @@ static int vtfs_create(
 static int vtfs_link(struct dentry* old_dentry, struct inode* dir, struct dentry* new_dentry) {
   struct vtfs_fs_info* info = VTFS_SB(dir->i_sb);
   struct inode* rl_inode = d_inode(old_dentry);
-  struct vtfs_name* name;
+  
+  char resp[256];
+  char parent_str[32];
+  char old_ino[32];
+
+  char encoded[3*VTFS_NAME_MAX+1];
+  int64_t code = 0;
+
   if (S_ISDIR(rl_inode->i_mode))
     return -EPERM;
   if (dir->i_sb != old_dentry->d_sb)
@@ -102,19 +116,21 @@ static int vtfs_link(struct dentry* old_dentry, struct inode* dir, struct dentry
   if (d_inode(new_dentry))
     return -EEXIST;
 
-  name = kzalloc(sizeof(*name), GFP_KERNEL);
-  if (!name)
-    return -ENOMEM;
+  snprintf(parent_str,sizeof(parent_str),"%lu", (unsigned long)dir->i_ino);
+  snprintf(old_ino,sizeof(old_ino),"%lu", (unsigned long)rl_inode->i_ino);
+  encode((const char *)new_dentry->d_name.name,encoded);
+  
+  code = vtfs_http_call(info->token, "link", resp, sizeof(resp), 6, 
+                        "parent", parent_str,
+                        "name", encoded,
+                        "old_ino",old_ino
+  );
 
-  strscpy(name->name, new_dentry->d_name.name, sizeof(name->name));
-  name->target = rl_inode->i_ino;
-  name->parent = dir->i_ino;
-
-  mutex_lock(&info->lock);
-  list_add_tail(&name->list, &info->names);
+  if(code != 0)
+    return 0;
+  
+  
   inc_nlink(rl_inode);
-  mutex_unlock(&info->lock);
-
   d_add(new_dentry, rl_inode);
 
   return 0;
@@ -122,25 +138,29 @@ static int vtfs_link(struct dentry* old_dentry, struct inode* dir, struct dentry
 
 static int vtfs_unlink(struct inode* parent_inode, struct dentry* child_dentry) {
   struct vtfs_fs_info* info = VTFS_SB(parent_inode->i_sb);
-  struct vtfs_name* name;
   struct inode* rel_inode = d_inode(child_dentry);
-  if (!rel_inode)
+
+  char resp[256];
+  char parent_str[32];
+  char encoded[3*VTFS_NAME_MAX+1];
+  int64_t code = 0;
+
+
+  snprintf(parent_str,sizeof(parent_str),"%lu", (unsigned long)parent_inode->i_ino);
+  encode((const char *)child_dentry->d_name.name,encoded);
+  
+  code = vtfs_http_call(info->token, "unlink", resp, sizeof(resp), 4, 
+                        "parent", parent_str,
+                        "name", encoded
+  );
+
+  if (code != 0)
     return -ENOMEM;
 
-  mutex_lock(&info->lock);
-  list_for_each_entry(name, &info->names, list) {
-    if (rel_inode->i_ino == name->target && !strcmp(name->name, child_dentry->d_name.name)) {
-      list_del(&name->list);
-      mutex_unlock(&info->lock);
-      kfree(name);
-      d_drop(child_dentry);
-      drop_nlink(rel_inode);
-      iput(rel_inode);
-      return 0;
-    }
-  }
+  d_drop(child_dentry);
+  drop_nlink(rel_inode);
+  iput(rel_inode);
 
-  mutex_unlock(&info->lock);
   return 0;
 }
 
@@ -148,36 +168,36 @@ static struct dentry* vtfs_mkdir(
     struct mnt_idmap* idmap, struct inode* dir, struct dentry* dentry, umode_t mode
 ) {
   struct vtfs_fs_info* info = VTFS_SB(dir->i_sb);
-  struct vtfs_object* obj;
-  struct vtfs_name* name;
   struct inode* new_inode;
+
+  char resp[32];
+  char parent_str[32];
+  char encoded[3 * VTFS_NAME_MAX + 1];
+  u64 ino = 0;
+  int64_t code = 0;
   (void)idmap;
 
-  name = kzalloc(sizeof(*name), GFP_KERNEL);
-  obj = kzalloc(sizeof(*obj), GFP_KERNEL);
+  snprintf(parent_str,sizeof(parent_str),"%lu",(unsigned long)dir->i_ino);
+  encode((const char *)dentry->d_name.name,encoded);
 
-  if (!obj || !name)
-    return ERR_PTR(-ENOMEM);
-
-  strscpy(name->name, dentry->d_name.name, sizeof(name->name));
-
-  name->parent = dir->i_ino;
-  obj->mode = mode | S_IFDIR;
+  code = vtfs_http_call(info->token,"mkdir", resp, sizeof(resp), 4,
+                        "name",encoded,
+                        "parent",parent_str
+  );
+  
+  if(code != 0)
+    return NULL;
+  
+  memcpy(&ino, resp, sizeof(ino)); /* payload = <Q> ino */
 
   mutex_lock(&info->lock);
-  name->target = info->next_ino;
-  obj->ino = info->next_ino++;
 
-  new_inode = vtfs_get_inode(dir->i_sb, NULL, obj->mode, obj->ino);
+  new_inode = vtfs_get_inode(dir->i_sb, NULL, mode,ino);
   if (!new_inode) {
     mutex_unlock(&info->lock);
-    kfree(obj);
-    kfree(name);
     return ERR_PTR(-ENOMEM);
   }
 
-  list_add_tail(&name->list, &info->names);
-  list_add_tail(&obj->list, &info->objects);
   inc_nlink(dir);
   mutex_unlock(&info->lock);
 
@@ -195,6 +215,23 @@ static int vtfs_rmdir(
   struct vtfs_name *name, *nametmp;
   bool empty = true;
 
+  char resp[256];
+  char parent_str[32];
+  char encoded[3*VTFS_NAME_MAX+1];
+  int64_t code = 0;
+
+
+  snprintf(parent_str,sizeof(parent_str),"%lu", (unsigned long)parent_inode->i_ino);
+  encode((const char *)child_dentry->d_name.name,encoded);
+  
+  code = vtfs_http_call(info->token, "rmdir", resp, sizeof(resp), 4, 
+                        "parent", parent_str,
+                        "name", encoded
+  );
+
+  if (code != 0)
+    return -ENOMEM;
+
   struct inode* rl_inode = d_inode(child_dentry);
 
   if (!rl_inode)
@@ -202,41 +239,10 @@ static int vtfs_rmdir(
   if (!S_ISDIR(rl_inode->i_mode))
     return -ENOTDIR;
 
-  mutex_lock(&info->lock);
-
-  list_for_each_entry(name, &info->names, list) {
-    if (name->parent == rl_inode->i_ino) {
-      empty = false;
-      break;
-    }
-  }
-
-  if (!empty) {
-    mutex_unlock(&info->lock);
-    return -ENOTEMPTY;
-  }
-
-  list_for_each_entry_safe(obj, tmp, &info->objects, list) {
-    if (obj->ino == rl_inode->i_ino) {
-      list_del(&obj->list);
-      mutex_unlock(&info->lock);
-
-      list_for_each_entry_safe(name, nametmp, &info->names, list) {
-        if (name->parent == parent_inode->i_ino && name->target == rl_inode->i_ino) {
-          list_del(&name->list);
-          kfree(name);
-        }
-      }
-
-      drop_nlink(rl_inode);
-      drop_nlink(parent_inode);
-      iput(rl_inode);
-      return 0;
-    }
-  }
-
-  mutex_unlock(&info->lock);
-  return -ENOENT;
+  drop_nlink(rl_inode);
+  drop_nlink(parent_inode);
+  iput(rl_inode);
+  return 0;
 }
 
 struct inode_operations vtfs_inode_ops = {

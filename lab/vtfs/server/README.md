@@ -79,18 +79,23 @@ Content-Length: N
 [int64 little-endian: 0 = OK, >0 = error][payload de N-8 bytes]
 ```
 
+Formato que espera el módulo (`vtfs_inode.c`, `vtfs_dir.c`, `vtfs_file.c`):
+todos los enteros van como `u64` little-endian (`struct.pack("<Q")`).
+`vtfs_http_call` ya separa el int64 de estado, así que el buffer del módulo
+contiene **solo** el payload.
+
 | método | parámetros | payload |
 |---|---|---|
-| `list` | `parent` | líneas `ino mode size name\n` |
-| `lookup` | `parent`, `name` | `ino mode size\n` |
-| `create` | `parent`, `name`, `mode` | `ino` nuevo (decimal) |
-| `mkdir` | `parent`, `name`, `mode` | `ino` nuevo |
+| `list` | `parent` | repetible `<Q ino><Q mode><Q len(name)>` + nombre |
+| `lookup` | `parent`, `name` | `<Q ino><Q mode><Q size>` |
+| `create` | `parent`, `name`, `mode` | `<Q ino>` nuevo |
+| `mkdir` | `parent`, `name` | `<Q ino>` nuevo |
 | `unlink` | `parent`, `name` | vacío |
 | `rmdir` | `parent`, `name` | vacío |
-| `write` | `ino`, `offset`, `len`, `data` (percent-encoded) | vacío |
+| `write` | `ino`, `offset`, `len`, `data` | vacío; `data` acepta **hex** (módulo) o `%XX` (test) |
 | `read` | `ino`, `offset`, `len` | bytes leídos |
 | `truncate` | `ino`, `size` | vacío |
-| `link` | `parent`, `name`, `ino` | el mismo `ino` |
+| `link` | `parent`, `name`, `old_ino` (o `ino`) | `<Q ino>` |
 | `flush` | — | vacío (para `.fsync`) |
 | `reset` | — | vacío (solo tests) |
 
@@ -194,3 +199,114 @@ salvo el módulo del kernel que corre en tu máquina.
 > Seguridad: no publiques `/admin` sin token, y no pongas la contraseña de
 > Supabase en el repo. Usa los secretos del proveedor (Fly secrets, systemd
 > `EnvironmentFile`, etc.).
+
+## 8. Runbook: de cero a montar la FS
+
+Todo verificado en este repo: `make` compila el módulo y `./test_http`
+pasa 23/23 contra el servidor usando el `http.c` real.
+
+### 1. Variables de entorno
+
+```sh
+cd lab/vtfs/server
+cp .env.example .env       # SOLO la primera vez
+```
+
+Edita `.env` con tu editor. Mínimo para funcionar **sin** Supabase:
+
+```ini
+VTFS_HOST=127.0.0.1
+VTFS_PORT=8080
+VTFS_ADMIN_TOKEN=un-secreto-largo
+# DATABASE_URL queda commented → usa SQLite local
+```
+
+Con Supabase (la BD en la nube) añade/descomenta:
+
+```ini
+DATABASE_URL=postgresql://postgres.TU_REF:TU_PASS@aws-0-TU_REGION.pooler.supabase.com:6543/postgres
+VTFS_HOST=0.0.0.0          # si el servidor está en otra máquina
+```
+
+> `DATABASE_URL` lleva la **contraseña de la base de datos**, no la anon key.
+> Antes, ejecuta `supabase_schema.sql` en el SQL Editor del proyecto.
+
+### 2. Arrancar el servidor
+
+```sh
+cd lab/vtfs/server
+./run.sh                   # carga .env y ejecuta server.py
+```
+
+En otra terminal comprueba:
+
+```sh
+curl -s -H 'X-Admin-Token: un-secreto-largo' \
+  'http://127.0.0.1:8080/admin/api/logs?since=0'
+```
+
+### 3. Probar el cliente HTTP (sin kernel)
+
+```sh
+cd lab/vtfs/server
+gcc -I shim -O2 -Wall -o test_http test_http.c
+./test_http                # 23/23 OK
+```
+
+### 4. Compilar y cargar el módulo
+
+```sh
+cd lab/vtfs
+make                       # genera source/vtfs.ko
+sudo insmod source/vtfs.ko
+dmesg | tail -5            # debe decir "VTFS joined the kernel"
+```
+
+Si el servidor no está en esta máquina, edita antes `source/http.c`:
+
+```c
+const char *SERVER_IP = "IP_DEL_SERVIDOR";
+const int SERVER_PORT = 8080;
+```
+
+y vuelve a `make`.
+
+### 5. Montar y usar
+
+```sh
+sudo mkdir -p /mnt/vt
+sudo mount -t vtfs "vtfs-token" /mnt/vt   # el token está hardcodeado en vtfs_main.c
+cd /mnt/vt
+touch hola.txt
+echo "hello world" > hola.txt
+cat hola.txt
+mkdir carpeta
+ln hola.txt copia.txt
+ls -l
+cat copia.txt
+```
+
+El token `"vtfs-token"` viene de `source/vtfs_main.c` (`info->token =
+kstrdup("vtfs-token", ...)`). El servidor acepta cualquier token y separa
+los datos por token.
+
+### 6. Verificación desde la consola
+
+- Web: http://127.0.0.1:8080/admin (pon el token admin en el campo).
+- CLI: `VTFS_ADMIN_TOKEN=un-secreto-largo python3 console.py`
+  ```
+  vtfs> req 20
+  vtfs> sql SELECT token, ino, mode, size, nlink FROM inodes;
+  vtfs> sql SELECT parent, name, ino FROM dentries;
+  ```
+- `dmesg -w` en otra terminal muestra los logs del módulo.
+
+### 7. Limpieza
+
+```sh
+cd / && sudo umount /mnt/vt
+sudo rmmod vtfs
+```
+
+Los archivos sobreviven: están en `vtfs.db` o en Supabase, no en la RAM
+del kernel. Vuelve a montar con el mismo token y seguirán ahí.

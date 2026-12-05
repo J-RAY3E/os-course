@@ -12,11 +12,9 @@ static int vtfs_fill_supper(struct super_block* sb, struct fs_context* fc) {
   if (!info)
     return -ENOMEM;
 
-  INIT_LIST_HEAD(&info->objects);
-  INIT_LIST_HEAD(&info->names);
-
   mutex_init(&info->lock);
 
+  info->token = kstrdup("vtfs-token", GFP_KERNEL) ;
   info->next_ino = 100;
   sb->s_fs_info = info;
   sb->s_op = &vtfs_super_ops;
@@ -31,8 +29,6 @@ static int vtfs_fill_supper(struct super_block* sb, struct fs_context* fc) {
     goto err_free;
   }
 
-  vtfs_seed_object(sb, 200, 1000, "dir", S_IFDIR | 0777, NULL, 0);
-  vtfs_seed_object(sb, 101, 1000, "test.txt", S_IFREG | 0777, "hello world", 11);
   return 0;
 
 err_free:

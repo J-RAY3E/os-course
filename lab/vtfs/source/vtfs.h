@@ -34,10 +34,9 @@ struct vtfs_name {
 };
 
 struct vtfs_fs_info {
-  struct list_head objects;
-  struct list_head names;
   struct mutex lock;
   ino_t next_ino;
+  char *token;
 };
 
 static inline struct vtfs_fs_info* VTFS_SB(struct super_block* sb) {

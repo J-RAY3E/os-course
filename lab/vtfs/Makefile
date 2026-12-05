@@ -1,6 +1,7 @@
 obj-m += source/vtfs.o
 
-source/vtfs-objs := source/vtfs.o \
+source/vtfs-objs := source/vtfs_main.o \
+                    source/http.o \
                     source/vtfs_inode.o \
                     source/vtfs_dir.o \
                     source/vtfs_file.o \

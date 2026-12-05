@@ -11,6 +11,7 @@
  *   python3 server.py &          # en otra terminal
  *   ./test_http [token]
  */
+#define _GNU_SOURCE /* memmem */
 #include "kernel_shim.h"
 #include "../source/http.c"
 
@@ -56,7 +57,9 @@ int main(int argc, char **argv) {
   CALL(V_ENOENT, "lookup", 2, "parent", "1000", "name", "a.txt");
   CALL(V_OK, "create", 3, "parent", "1000", "name", "a.txt", "mode", "33279");
   char ino[32];
-  snprintf(ino, sizeof(ino), "%ld", strtol(buf, NULL, 10));
+  uint64_t id = 0;
+  memcpy(&id, buf, sizeof(id)); /* payload = <Q> ino */
+  snprintf(ino, sizeof(ino), "%llu", (unsigned long long)id);
   printf("  -> a.txt recibió ino %s\n", ino);
 
   /* http.c NO codifica los parámetros: hay que pasarlos ya codificados
@@ -69,14 +72,20 @@ int main(int argc, char **argv) {
 
   CALL(V_OK, "mkdir", 3, "parent", "1000", "name", "dir", "mode", "16895");
   char dir[32];
-  snprintf(dir, sizeof(dir), "%ld", strtol(buf, NULL, 10));
+  id = 0;
+  memcpy(&id, buf, sizeof(id));
+  snprintf(dir, sizeof(dir), "%llu", (unsigned long long)id);
   CALL(V_OK, "create", 3, "parent", dir, "name", "b.txt", "mode", "33279");
   CALL(V_OK, "list", 1, "parent", dir);
-  check("list contiene b.txt", strstr(buf, "b.txt") ? V_OK : V_ENOENT, V_OK);
+  check("list contiene b.txt",
+        memmem(buf, sizeof(buf), "b.txt", 5) ? V_OK : V_ENOENT, V_OK);
 
   CALL(V_OK, "link", 3, "parent", "1000", "name", "hard.txt", "ino", ino);
   CALL(V_OK, "lookup", 2, "parent", "1000", "name", "hard.txt");
-  check("hard link -> mismo ino", strncmp(buf, ino, strlen(ino)) == 0 ? V_OK : -1, V_OK);
+  uint64_t looked = 0;
+  memcpy(&looked, buf, sizeof(looked)); /* payload = <Q ino><Q mode><Q size> */
+  check("hard link -> mismo ino",
+        looked == strtoull(ino, NULL, 10) ? V_OK : -1, V_OK);
 
   CALL(V_OK, "unlink", 2, "parent", "1000", "name", "a.txt");
   CALL(V_OK, "read", 3, "ino", ino, "offset", "0", "len", "11");

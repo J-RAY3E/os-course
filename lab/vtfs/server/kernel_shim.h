@@ -35,6 +35,7 @@ struct kvec {
   void *iov_base;
   size_t iov_len;
 };
+struct sockaddr_unsized; /* http.c hace cast a este tipo (kernel 6.x+) */
 
 struct socket {
   int fd;
@@ -73,10 +74,10 @@ static inline int sock_create_kern(void *net, int family, int type, int proto,
   return 0;
 }
 
-static inline int kernel_connect(struct socket *s, const struct sockaddr *addr,
+static inline int kernel_connect(struct socket *s, const void *addr,
                                  socklen_t len, int flags) {
   (void)flags;
-  return connect(s->fd, addr, len);
+  return connect(s->fd, (const struct sockaddr *)addr, len);
 }
 
 static inline int kernel_sendmsg(struct socket *s, struct msghdr *msg,

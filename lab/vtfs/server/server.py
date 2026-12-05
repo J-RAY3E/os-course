@@ -57,6 +57,15 @@ def log_line(text):
     print(line, flush=True)
 
 
+def decode_data(text, length):
+    """Acepta los dos formatos que usa el módulo/test: hex (bin2hex) y %XX."""
+    if len(text) == 2 * length and all(
+        c in "0123456789abcdefABCDEF" for c in text
+    ):
+        return bytes.fromhex(text)
+    return text.encode("latin-1")[:length]
+
+
 def jsonable(value):
     """Convierte BLOB/BYTEA a algo serializable en JSON."""
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -232,8 +241,12 @@ def m_list(tok, q):
         "WHERE d.token=? AND d.parent=? ORDER BY d.ino",
         (tok, parent),
     ).fetchall()
-    payload = "".join(f"{r['ino']} {r['mode']} {r['size']} {r['name']}\n" for r in rows)
-    return OK, payload.encode("latin-1")
+    # Formato del módulo: <Q ino><Q mode><Q len(name)> + name, repetible.
+    payload = bytearray()
+    for r in rows:
+        nb = r["name"].encode("latin-1")
+        payload += struct.pack("<QQQ", r["ino"], r["mode"], len(nb)) + nb
+    return OK, bytes(payload)
 
 
 def m_lookup(tok, q):
@@ -244,7 +257,8 @@ def m_lookup(tok, q):
     i = get_inode(tok, d["ino"])
     if i is None:
         return ENOENT, b""
-    return OK, f"{i['ino']} {i['mode']} {i['size']}\n".encode()
+    # <QQQ> = ino, mode, size (el módulo hace memcpy de 8+8+8 bytes)
+    return OK, struct.pack("<QQQ", i["ino"], i["mode"], i["size"])
 
 
 def m_create(tok, q):
@@ -264,13 +278,13 @@ def m_create(tok, q):
             "INSERT INTO dentries(token,parent,name,ino) VALUES (?,?,?,?)",
             (tok, parent, name, ino),
         )
-    return OK, str(ino).encode()
+    return OK, struct.pack("<Q", ino)
 
 
 def m_mkdir(tok, q):
     code, payload = m_create(tok, q)
     if code == OK:
-        ino = int(payload)
+        ino = struct.unpack("<Q", payload)[0]
         with conn:
             conn.execute(
                 "UPDATE inodes SET mode=? WHERE token=? AND ino=?",
@@ -328,8 +342,8 @@ def m_write(tok, q):
     i = get_inode(tok, ino)
     if not is_reg(i):
         return ENOENT, b""
-    # parse_qs con latin-1 hace round-trip exacto de %XX -> byte.
-    blob = p(q, "data").encode("latin-1")[:length]
+    # El módulo manda hex (bin2hex); test_http manda %XX. Ambos válidos.
+    blob = decode_data(p(q, "data"), length)
     blob += b"\0" * (length - len(blob))
     old = bytes(i["data"])
     if off > len(old):
@@ -367,7 +381,9 @@ def m_truncate(tok, q):
 
 
 def m_link(tok, q):
-    parent, name, ino = pi(q, "parent"), p(q, "name"), pi(q, "ino")
+    parent, name = pi(q, "parent"), p(q, "name")
+    # El módulo usa "old_ino"; el test usa "ino".
+    ino = pi(q, "ino", pi(q, "old_ino"))
     i = get_inode(tok, ino)
     # El enunciado: hard links solo para archivos regulares.
     if not is_reg(i):
@@ -384,7 +400,7 @@ def m_link(tok, q):
         conn.execute(
             "UPDATE inodes SET nlink=nlink+1 WHERE token=? AND ino=?", (tok, ino)
         )
-    return OK, str(ino).encode()
+    return OK, struct.pack("<Q", ino)
 
 
 def m_flush(tok, q):
