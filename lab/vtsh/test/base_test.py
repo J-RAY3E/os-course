@@ -7,7 +7,9 @@ from shell import Shell
 
 class BaseShellTest(TestCase):
     def setUp(self):
-        self.shell = Shell("../build/bin/vtsh")
+        project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        binary_path = os.path.join(project_root, "build", "bin", "vtsh")
+        self.shell = Shell(binary_path)
         self.test_files = set()
 
     def tearDown(self):
