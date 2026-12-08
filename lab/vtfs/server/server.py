@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
-"""Servidor mínimo de VTFS (parte 10) — guarda en PostgreSQL/Supabase.
+"""Minimal VTFS server (part 10) - stores data in PostgreSQL/Supabase.
 
-Contrato de red, idéntico a ../source/http.c (vtfs_http_call):
+Network contract, identical to ../source/http.c (vtfs_http_call):
 
     GET /api/<method>?token=<token>&<param>=<value>&...
 
     HTTP/1.1 200 OK
     Content-Length: N
-    <int64 little-endian: 0 = OK, >0 = error de API><N-8 bytes de payload>
+    <int64 little-endian: 0 = OK, >0 = API error><N-8 bytes of payload>
 
 Storage:
-  * Si hay DATABASE_URL (recomendado, Supabase): psycopg3 -> PostgreSQL.
-  * Si no: SQLite local (vtfs.db) para probar sin credenciales.
+  * With DATABASE_URL (recommended, Supabase): psycopg3 -> PostgreSQL.
+  * Without it: local SQLite (vtfs.db) for testing without credentials.
 
-Arrancar:
-    export DATABASE_URL='postgresql://postgres:[PASS]@db.[REF].supabase.co:5432/postgres'
-    python3 server.py
+Run:
+    cp .env.example .env       # then edit DATABASE_URL with the Supabase URI
+    python3 server.py          # loads .env automatically
+    python3 server.py --check  # only test the connection
+
+The URI is copied verbatim from Supabase -> Project Settings -> Database ->
+Connection string. Port 6543 is the transaction pooler: that is why the
+connection uses prepare_threshold=None (prepared statements are not valid in
+that mode).
 """
 
 import datetime
@@ -24,21 +30,51 @@ import os
 import re
 import sqlite3
 import struct
+import sys
 import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+
+def load_dotenv(path):
+    """Load .env on its own, with no external dependencies (KEY=VALUE)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):]
+                key, val = line.split("=", 1)
+                key, val = key.strip(), val.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+                    quote = val[0]
+                    val = val[1:-1]
+                    if quote == "'":
+                        val = val.replace("'\\''", "'")
+                else:
+                    val = re.split(r"\s+#", val, maxsplit=1)[0].rstrip()
+                # A variable already exported in the shell takes precedence.
+                os.environ.setdefault(key, val)
+    except FileNotFoundError:
+        pass
+
+
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+
 HOST = os.environ.get("VTFS_HOST", "127.0.0.1")
 PORT = int(os.environ.get("VTFS_PORT", "8080"))
 DATABASE_URL = os.environ.get("DATABASE_URL")
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vtfs.db")
+DB_PATH = os.environ.get(
+    "VTFS_DB_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "vtfs.db"),
+)
 ADMIN_TOKEN = os.environ.get("VTFS_ADMIN_TOKEN")
 ALLOW_WRITE_QUERIES = os.environ.get("VTFS_ALLOW_WRITE_QUERIES") == "1"
-ADMIN_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "admin.html")
 
-# Consola: historial en memoria (se reinicia al arrancar el proceso).
 LOG_BUFFER = deque(maxlen=500)
 REQ_BUFFER = deque(maxlen=500)
 LOG_SEQ = 0
@@ -58,7 +94,7 @@ def log_line(text):
 
 
 def decode_data(text, length):
-    """Acepta los dos formatos que usa el módulo/test: hex (bin2hex) y %XX."""
+    """Accept both formats used by the module: hex (bin2hex) and %XX."""
     if len(text) == 2 * length and all(
         c in "0123456789abcdefABCDEF" for c in text
     ):
@@ -67,7 +103,7 @@ def decode_data(text, length):
 
 
 def jsonable(value):
-    """Convierte BLOB/BYTEA a algo serializable en JSON."""
+    """Convert BLOB/BYTEA into something serializable as JSON."""
     if isinstance(value, (bytes, bytearray, memoryview)):
         b = bytes(value)
         return {"hex": b.hex(), "len": len(b)}
@@ -77,13 +113,13 @@ def jsonable(value):
     except (TypeError, ValueError):
         return str(value)
 
+
 S_IFDIR = 0o040000
 S_IFREG = 0o100000
-MODE_DIR = S_IFDIR | 0o777  # 16895
-MODE_REG = S_IFREG | 0o777  # 33279
+MODE_DIR = S_IFDIR | 0o777
+MODE_REG = S_IFREG | 0o777
 ROOT_INO = 1000
 
-# Códigos positivos devueltos dentro del int64 (el kernel los mapea a errno).
 OK = 0
 EEXIST = 1
 ENOENT = 2
@@ -96,7 +132,6 @@ USING_POSTGRES = bool(DATABASE_URL)
 
 
 class _Cursor:
-    """Envuelve el cursor para que la API sea igual en ambos backends."""
 
     def __init__(self, cur):
         self._cur = cur
@@ -109,7 +144,6 @@ class _Cursor:
 
 
 class _Connection:
-    """Adapta `?` -> `%s` y expone execute()/commit()/with para los dos motores."""
 
     def __init__(self, conn, postgres):
         self.conn = conn
@@ -123,12 +157,18 @@ class _Connection:
     def commit(self):
         self.conn.commit()
 
+    def rollback(self):
+        self.conn.rollback()
+
     def __enter__(self):
-        self.conn.__enter__()
         return self
 
-    def __exit__(self, *exc):
-        return self.conn.__exit__(*exc)
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.conn.commit()
+        else:
+            self.conn.rollback()
+        return False
 
 
 if USING_POSTGRES:
@@ -136,12 +176,28 @@ if USING_POSTGRES:
     from psycopg.rows import dict_row
 
     print("Storage: PostgreSQL/Supabase", flush=True)
-    conn = _Connection(
-        psycopg.connect(DATABASE_URL, row_factory=dict_row), True
-    )
+    try:
+        raw_pg = psycopg.connect(
+            DATABASE_URL,
+            row_factory=dict_row,
+            prepare_threshold=None,
+            connect_timeout=15,
+            application_name="vtfs",
+        )
+    except Exception as exc:
+        sys.stderr.write(
+            "ERROR: could not connect to PostgreSQL/Supabase.\n"
+            f"  {type(exc).__name__}: {exc}\n\n"
+            "Check DATABASE_URL in .env. Copy it verbatim from:\n"
+            "  Supabase -> Project Settings -> Database -> Connection string\n"
+            "and replace [YOUR-PASSWORD]. If the password contains special\n"
+            "characters (@ : / # ? & %), it must be percent-encoded.\n"
+        )
+        raise SystemExit(1)
+    conn = _Connection(raw_pg, True)
     blob_type = "BYTEA"
 else:
-    print(f"Storage: SQLite local ({DB_PATH})", flush=True)
+    print(f"Storage: local SQLite ({DB_PATH})", flush=True)
     raw = sqlite3.connect(DB_PATH, check_same_thread=False)
     raw.row_factory = sqlite3.Row
     raw.execute("PRAGMA journal_mode=WAL")
@@ -181,6 +237,78 @@ else:
     conn.conn.executescript(";\n".join(DDL))
 
 
+def _pg_connect():
+    return psycopg.connect(
+        DATABASE_URL,
+        row_factory=dict_row,
+        prepare_threshold=None,
+        connect_timeout=15,
+        application_name="vtfs",
+    )
+
+
+def _pg_setup(connection):
+    with connection:
+        for stmt in DDL:
+            connection.execute(stmt)
+
+
+def _reconnect_postgres():
+    global conn
+    old = conn
+    try:
+        old.conn.close()
+    except Exception:
+        pass
+    new = _Connection(_pg_connect(), True)
+    _pg_setup(new)
+    conn = new
+    log_line("PostgreSQL/Supabase: connection re-established")
+
+
+def _is_connection_lost(exc):
+    if not USING_POSTGRES:
+        return False
+    if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+        return True
+    msg = str(exc).lower()
+    return any(s in msg for s in (
+        "connection is closed",
+        "connection already closed",
+        "server closed the connection",
+        "terminating connection",
+        "connection reset",
+        "broken pipe",
+        "ssl connection has been closed",
+        "could not receive data from server",
+        "no connection to server",
+    ))
+
+
+def _run_api(tok, method, q):
+    if USING_POSTGRES and (conn.conn.closed or conn.conn.broken):
+        _reconnect_postgres()
+    ensure_token(tok)
+    code, payload = METHODS[method](tok, q)
+    conn.commit()
+    return code, payload
+
+
+def api_call(tok, method, q):
+    try:
+        return _run_api(tok, method, q)
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        if not _is_connection_lost(exc):
+            raise
+        log_line(f"PostgreSQL/Supabase disconnected ({exc}); reconnecting")
+        _reconnect_postgres()
+        return _run_api(tok, method, q)
+
+
 def p(q, name, default=""):
     return q.get(name, [default])[0]
 
@@ -193,7 +321,6 @@ def pi(q, name, default=None):
 
 
 def ensure_token(tok):
-    """Primera petición de un token: crea raíz (ino 1000) y contador."""
     if conn.execute("SELECT 1 FROM meta WHERE token=?", (tok,)).fetchone() is None:
         with conn:
             conn.execute("INSERT INTO meta VALUES (?, ?)", (tok, 101))
@@ -218,7 +345,8 @@ def get_dentry(tok, parent, name):
 
 
 def alloc_ino(tok):
-    ino = conn.execute("SELECT next_ino FROM meta WHERE token=?", (tok,)).fetchone()[0]
+    row = conn.execute("SELECT next_ino FROM meta WHERE token=?", (tok,)).fetchone()
+    ino = row["next_ino"]
     conn.execute("UPDATE meta SET next_ino=? WHERE token=?", (ino + 1, tok))
     return ino
 
@@ -241,7 +369,7 @@ def m_list(tok, q):
         "WHERE d.token=? AND d.parent=? ORDER BY d.ino",
         (tok, parent),
     ).fetchall()
-    # Formato del módulo: <Q ino><Q mode><Q len(name)> + name, repetible.
+
     payload = bytearray()
     for r in rows:
         nb = r["name"].encode("latin-1")
@@ -257,7 +385,6 @@ def m_lookup(tok, q):
     i = get_inode(tok, d["ino"])
     if i is None:
         return ENOENT, b""
-    # <QQQ> = ino, mode, size (el módulo hace memcpy de 8+8+8 bytes)
     return OK, struct.pack("<QQQ", i["ino"], i["mode"], i["size"])
 
 
@@ -290,7 +417,6 @@ def m_mkdir(tok, q):
                 "UPDATE inodes SET mode=? WHERE token=? AND ino=?",
                 (MODE_DIR, tok, ino),
             )
-        return OK, payload
     return code, payload
 
 
@@ -342,7 +468,7 @@ def m_write(tok, q):
     i = get_inode(tok, ino)
     if not is_reg(i):
         return ENOENT, b""
-    # El módulo manda hex (bin2hex); test_http manda %XX. Ambos válidos.
+
     blob = decode_data(p(q, "data"), length)
     blob += b"\0" * (length - len(blob))
     old = bytes(i["data"])
@@ -382,10 +508,8 @@ def m_truncate(tok, q):
 
 def m_link(tok, q):
     parent, name = pi(q, "parent"), p(q, "name")
-    # El módulo usa "old_ino"; el test usa "ino".
     ino = pi(q, "ino", pi(q, "old_ino"))
     i = get_inode(tok, ino)
-    # El enunciado: hard links solo para archivos regulares.
     if not is_reg(i):
         return EISDIR, b""
     if not is_dir(get_inode(tok, parent)):
@@ -404,13 +528,11 @@ def m_link(tok, q):
 
 
 def m_flush(tok, q):
-    """Para .fsync: confirma la transacción pendiente."""
     conn.commit()
     return OK, b""
 
 
 def m_reset(tok, q):
-    """Solo para tests: borra todo el estado del token."""
     with conn:
         conn.execute("DELETE FROM dentries WHERE token=?", (tok,))
         conn.execute("DELETE FROM inodes WHERE token=?", (tok,))
@@ -431,14 +553,13 @@ METHODS = {
     "truncate": m_truncate,
     "link": m_link,
     "flush": m_flush,
-    "reset": m_reset,  # helper de test, no lo llama el kernel
+    "reset": m_reset,
 }
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    # ----------respuestas y autenticación de la consola----------
     def send_bytes(self, body, ctype="application/octet-stream", code=200):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -453,31 +574,21 @@ class Handler(BaseHTTPRequestHandler):
     def admin_ok(self, q):
         supplied = self.headers.get("X-Admin-Token") or p(q, "admin_token")
         if not ADMIN_TOKEN:
-            self.send_json({"error": "define VTFS_ADMIN_TOKEN para usar la consola"}, 403)
+            self.send_json({"error": "set VTFS_ADMIN_TOKEN to use the console"}, 403)
             return False
         if supplied != ADMIN_TOKEN:
-            self.send_json({"error": "token de administrador inválido"}, 403)
+            self.send_json({"error": "invalid admin token"}, 403)
             return False
         return True
 
-    # ----------API del filesystem (la que usa http.c)----------
     def do_GET(self):
         global REQ_SEQ
         start = time.monotonic()
         u = urlparse(self.path)
-        # latin-1: %XX -> byte exacto (necesario para datos binarios/ASCII).
+        # latin-1: %XX -> exact byte (needed for binary/ASCII data).
         q = parse_qs(u.query, keep_blank_values=True, encoding="latin-1")
 
-        # --- consola de administración ---
-        if u.path == "/admin":
-            if self.admin_ok(q):
-                try:
-                    with open(ADMIN_HTML, "rb") as f:
-                        html = f.read()
-                    self.send_bytes(html, "text/html; charset=utf-8")
-                except OSError as exc:
-                    self.send_json({"error": str(exc)}, 500)
-            return
+        # --- console API (/admin/api/*) ---
         if u.path == "/admin/api/logs":
             if self.admin_ok(q):
                 since = int(p(q, "since", "0") or 0)
@@ -495,7 +606,6 @@ class Handler(BaseHTTPRequestHandler):
                 })
             return
 
-        # --- API normal ---
         method = "?"
         try:
             parts = u.path.split("/")
@@ -505,10 +615,13 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = EINVAL, b""
             else:
                 with lock:
-                    ensure_token(tok)
                     try:
-                        code, payload = METHODS[method](tok, q)
-                    except Exception as exc:  # siempre dentro del contrato
+                        code, payload = api_call(tok, method, q)
+                    except Exception as exc:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
                         code, payload = EINVAL, str(exc).encode("latin-1")[:256]
         except Exception as exc:
             code, payload = EINVAL, str(exc).encode("latin-1")[:256]
@@ -523,11 +636,10 @@ class Handler(BaseHTTPRequestHandler):
         })
         log_line(f"{method} {u.path} -> {code} ({len(payload)} B, {ms} ms)")
 
-    # ----------consola: ejecutar SQL----------
     def do_POST(self):
         u = urlparse(self.path)
         if u.path != "/admin/api/query":
-            self.send_json({"error": "no encontrado"}, 404)
+            self.send_json({"error": "not found"}, 404)
             return
         q = parse_qs(u.query, keep_blank_values=True, encoding="latin-1")
         if not self.admin_ok(q):
@@ -537,23 +649,23 @@ class Handler(BaseHTTPRequestHandler):
                         keep_blank_values=True)
         sql = form.get("sql", [""])[0].strip()
         if not sql:
-            self.send_json({"error": "falta sql"}, 400)
+            self.send_json({"error": "missing sql"}, 400)
             return
-        # Por defecto solo SELECT; para escribir: VTFS_ALLOW_WRITE_QUERIES=1.
+
         clean = re.sub(r"^\s*(--[^\n]*\n\s*|/\*.*?\*/\s*)*", "", sql, flags=re.S).lstrip()
         if not clean.lower().startswith("select") and not ALLOW_WRITE_QUERIES:
-            self.send_json({"error": "solo SELECT; activa VTFS_ALLOW_WRITE_QUERIES=1 para escribir"}, 403)
+            self.send_json({"error": "SELECT only; enable VTFS_ALLOW_WRITE_QUERIES=1 to write"}, 403)
             return
         try:
             with lock:
-                cur = conn.conn.execute(sql)  # SQL literal: sin traducir '?'
+                cur = conn.conn.execute(sql)
                 if cur.description:
                     cols = [d[0] for d in cur.description]
                     rows = []
                     for r in cur.fetchall():
                         vals = [r[c] for c in cols] if isinstance(r, dict) else list(r)
                         rows.append({c: jsonable(v) for c, v in zip(cols, vals)})
-                    conn.commit()  # cerrar transacción de lectura
+                    conn.commit()
                     self.send_json({"columns": cols, "rows": rows, "count": len(rows)})
                 else:
                     conn.commit()
@@ -568,9 +680,23 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    log_line(f"VTFS server en http://{HOST}:{PORT}")
+    if "--check" in sys.argv:
+        try:
+            conn.execute("SELECT 1").fetchone()
+            conn.commit()
+            print("Connection OK:",
+                  "PostgreSQL/Supabase" if USING_POSTGRES
+                  else f"local SQLite ({DB_PATH})")
+            raise SystemExit(0)
+        except SystemExit:
+            raise
+        except Exception as exc:
+            print("Connection FAILED:", exc)
+            raise SystemExit(1)
+
+    log_line(f"VTFS server at http://{HOST}:{PORT}")
     log_line("Storage: " + ("PostgreSQL/Supabase" if USING_POSTGRES
-                            else f"SQLite local ({DB_PATH})"))
-    log_line("Consola: " + ("/admin (protegida por VTFS_ADMIN_TOKEN)"
-                            if ADMIN_TOKEN else "DESACTIVADA (define VTFS_ADMIN_TOKEN)"))
+                            else f"local SQLite ({DB_PATH})"))
+    log_line("Admin API: " + ("/admin/api/* (VTFS_ADMIN_TOKEN)" if ADMIN_TOKEN
+              else "DISABLED (set VTFS_ADMIN_TOKEN)"))
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

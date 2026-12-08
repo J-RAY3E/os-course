@@ -1,10 +1,9 @@
-# secretos (NUNCA commitear)
+# secrets (NEVER commit)
 .env
 
-# artefactos generados por las pruebas
+# local SQLite fallback
 vtfs.db
 vtfs.db-*
-test
-test_http
-*.o
+
+# Python
 __pycache__/

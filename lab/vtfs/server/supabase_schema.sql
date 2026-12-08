@@ -1,10 +1,3 @@
--- Ejecutar una vez en tu proyecto de Supabase:
---   SQL Editor -> New query -> pegar -> Run
--- o desde shell:  psql "$DATABASE_URL" -f supabase_schema.sql
---
--- El servidor.py también crea las tablas si faltan, pero conviene correr
--- este script para controlar los tipos (BIGINT/BYTEA).
-
 CREATE TABLE IF NOT EXISTS inodes (
     token TEXT NOT NULL,
     ino   BIGINT NOT NULL,
@@ -27,6 +20,3 @@ CREATE TABLE IF NOT EXISTS meta (
     token    TEXT PRIMARY KEY,
     next_ino BIGINT NOT NULL
 );
-
--- Nota: la conexión directa con el usuario `postgres` de Supabase bypassa
--- RLS. Si usas una role con RLS activo, añade políticas para esa role.
