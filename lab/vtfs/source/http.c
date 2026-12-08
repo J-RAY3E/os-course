@@ -5,7 +5,7 @@
 #include <linux/socket.h>
 #include <linux/uio.h>
 
-const char *SERVER_IP = "127.0.0.1"; /* cambiar por la IP del servidor si es remoto */
+const char *SERVER_IP = "127.0.0.1";
 const int SERVER_PORT = 8080;
 
 // callee should call free_request on received buffer

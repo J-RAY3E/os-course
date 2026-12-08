@@ -1,0 +1,18 @@
+digraph lifecycle {
+  graph [rankdir=LR, fontname="Noto Sans", fontsize=9, bgcolor="white", pad=0.14,
+         nodesep=0.28, ranksep=0.42];
+  node  [fontname="Noto Sans", fontsize=8.5, shape=box, style="rounded,filled",
+         fillcolor="#eeeeee", color="#555555", penwidth=0.9,
+         margin="0.13,0.08"];
+  edge  [fontname="Noto Sans", fontsize=7.5, color="#333333", arrowsize=0.55];
+
+  s1 [label="Состояние 1\ninode 101\nnlink = 1\nодно имя\nданные хранятся", fillcolor="#f2f2f2"];
+  s2 [label="Состояние 2\ninode 101\nnlink = 2\nдва имени\nданные общие", fillcolor="#e2e2e2"];
+  s3 [label="Состояние 3\ninode 101\nnlink = 1\nодно имя\nданные хранятся", fillcolor="#f2f2f2"];
+  s4 [label="Состояние 4\ninode 101\nnlink = 0\nимён нет\nданные удалены", fillcolor="#d2d2d2"];
+
+  s1 -> s2 [label=" link()\n +1 имя"];
+  s2 -> s3 [label=" unlink()\n −1 имя"];
+  s3 -> s4 [label=" unlink()\n последнее имя"];
+  s1 -> s4 [label=" unlink()\n единственное имя", style=dashed, constraint=false];
+}

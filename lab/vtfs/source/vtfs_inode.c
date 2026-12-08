@@ -1,14 +1,13 @@
 #include "http.h"
 #include "vtfs.h"
 
-// inode operations
 static struct dentry* vtfs_lookup(
     struct inode* parent_inode, struct dentry* child_dentry, unsigned int flag
 ) {
-  // dos cosas inode del directorio  y  dentry  del objeto que se esta buscando dir/file
+
   struct vtfs_fs_info* info = VTFS_SB(parent_inode->i_sb);
 
-  // variables for http implementation
+  // fields for http implementation
   char resp[64];
   char parent_str[32];
   char encoded[3 * VTFS_NAME_MAX + 1];
@@ -21,15 +20,23 @@ static struct dentry* vtfs_lookup(
   snprintf(parent_str, sizeof(parent_str),"%lu",(unsigned long)parent_inode->i_ino);
   encode((const char *)child_dentry->d_name.name,encoded);
   
-  code = vtfs_http_call(info->token, "lookup", resp, sizeof(resp), 4,
+  code = vtfs_http_call(info->token, "lookup", resp, sizeof(resp), 2,
                 "parent", parent_str,
                 "name", encoded     
   );
 
-  if(code != 0 )
-    return NULL;
+  if (code != 0) {
+    /*
+     * ENOENT (2): el dentry has to be cached as negative dentry
+     */
+    if (code == 2) {
+      d_add(child_dentry, NULL);
+      return NULL;
+    }
+    return ERR_PTR(-EIO);
+  }
 
-  // vtfs_http_call ya extrajo el int64: resp contiene SOLO el payload <QQQ>
+  // vtfs_http_call :  resp contains just the payload <QQQ>
   memcpy(&ino, resp, 8);
   memcpy(&mode, resp + 8, 8);
   memcpy(&size, resp + 16, 8);
@@ -70,7 +77,7 @@ static int vtfs_create(
 
   encode((const char *)child_dentry->d_name.name,encoded);
 
-  code = vtfs_http_call(info->token,"mkdir", resp, sizeof(resp), 4,
+  code = vtfs_http_call(info->token,"create", resp, sizeof(resp), 3,
                         "name",encoded,
                         "parent",parent_str,
                         "mode",mode_str
@@ -79,7 +86,7 @@ static int vtfs_create(
   if(code != 0)
     return 0;
 
-  memcpy(&ino, resp, sizeof(ino)); /* payload = <Q> ino */
+  memcpy(&ino, resp, sizeof(ino));
 
   mutex_lock(&info->lock);
 
@@ -120,7 +127,7 @@ static int vtfs_link(struct dentry* old_dentry, struct inode* dir, struct dentry
   snprintf(old_ino,sizeof(old_ino),"%lu", (unsigned long)rl_inode->i_ino);
   encode((const char *)new_dentry->d_name.name,encoded);
   
-  code = vtfs_http_call(info->token, "link", resp, sizeof(resp), 6, 
+  code = vtfs_http_call(info->token, "link", resp, sizeof(resp), 3, 
                         "parent", parent_str,
                         "name", encoded,
                         "old_ino",old_ino
@@ -149,7 +156,7 @@ static int vtfs_unlink(struct inode* parent_inode, struct dentry* child_dentry) 
   snprintf(parent_str,sizeof(parent_str),"%lu", (unsigned long)parent_inode->i_ino);
   encode((const char *)child_dentry->d_name.name,encoded);
   
-  code = vtfs_http_call(info->token, "unlink", resp, sizeof(resp), 4, 
+  code = vtfs_http_call(info->token, "unlink", resp, sizeof(resp), 2, 
                         "parent", parent_str,
                         "name", encoded
   );
@@ -180,7 +187,7 @@ static struct dentry* vtfs_mkdir(
   snprintf(parent_str,sizeof(parent_str),"%lu",(unsigned long)dir->i_ino);
   encode((const char *)dentry->d_name.name,encoded);
 
-  code = vtfs_http_call(info->token,"mkdir", resp, sizeof(resp), 4,
+  code = vtfs_http_call(info->token,"mkdir", resp, sizeof(resp), 2,
                         "name",encoded,
                         "parent",parent_str
   );
@@ -188,7 +195,7 @@ static struct dentry* vtfs_mkdir(
   if(code != 0)
     return NULL;
   
-  memcpy(&ino, resp, sizeof(ino)); /* payload = <Q> ino */
+  memcpy(&ino, resp, sizeof(ino));
 
   mutex_lock(&info->lock);
 
@@ -224,7 +231,7 @@ static int vtfs_rmdir(
   snprintf(parent_str,sizeof(parent_str),"%lu", (unsigned long)parent_inode->i_ino);
   encode((const char *)child_dentry->d_name.name,encoded);
   
-  code = vtfs_http_call(info->token, "rmdir", resp, sizeof(resp), 4, 
+  code = vtfs_http_call(info->token, "rmdir", resp, sizeof(resp), 2, 
                         "parent", parent_str,
                         "name", encoded
   );

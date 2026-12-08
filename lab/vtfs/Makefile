@@ -14,6 +14,12 @@ EXTRA_CFLAGS = -Wall -g
 all:
 	make -C $(KDIR) M=$(PWD) modules
 
+# Borra solo los objetos intermedios; conserva source/vtfs.ko.
+clean-objs:
+	rm -f source/*.o ./*.o ./.module-common.o
+
 clean:
 	make -C $(KDIR) M=$(PWD) clean
 	rm -rf .cache
+
+.PHONY: all clean-objs clean

@@ -1,17 +1,12 @@
 #include "http.h"
 #include "vtfs.h"
 
-/*
- * list devuelve, después de los 8 bytes del int64 de estado, registros:
- *   <Q ino><Q mode><Q name_len> + name_len bytes del nombre
- * El buffer se limpia antes de la llamada: un registro todo ceros marca
- * el final, porque vtfs_http_call() no devuelve la longitud del payload.
- */
+
 static int vtfs_iterate_shared(struct file* file, struct dir_context* ctx) {
   struct inode* dir = file_inode(file);
   struct vtfs_fs_info* info = VTFS_SB(dir->i_sb);
   const size_t cap = 4096;
-  size_t pos = 0; /* vtfs_http_call devuelve el código aparte; resp es el payload */
+  size_t pos = 0;
   char* buf;
   char parent[32];
   int64_t code;
@@ -26,7 +21,7 @@ static int vtfs_iterate_shared(struct file* file, struct dir_context* ctx) {
     return -ENOMEM;
 
   snprintf(parent, sizeof(parent), "%lu", (unsigned long)dir->i_ino);
-  code = vtfs_http_call(info->token, "list", buf, cap, 2, "parent", parent);
+  code = vtfs_http_call(info->token, "list", buf, cap, 1, "parent", parent);
   if (code != 0) {
     kfree(buf);
     return -EIO;
@@ -46,10 +41,12 @@ static int vtfs_iterate_shared(struct file* file, struct dir_context* ctx) {
       break;
     }
 
-    if (n >= ctx->pos &&
-        !dir_emit(ctx, buf + pos, name_len, ino,
-                  S_ISDIR(mode) ? DT_DIR : DT_REG)) {
-      break;
+    if (n >= ctx->pos) {
+      if (!dir_emit(ctx, buf + pos, name_len, ino,
+                    S_ISDIR(mode) ? DT_DIR : DT_REG))
+        break;
+
+      ctx->pos = n + 1;
     }
     pos += name_len;
     n++;

@@ -43,13 +43,13 @@ static inline struct vtfs_fs_info* VTFS_SB(struct super_block* sb) {
   return sb->s_fs_info;
 }
 
-/* Tablas definidas en las otras unidades de traduccion */
+/* shared tables */
 extern struct inode_operations vtfs_inode_ops;
 extern const struct file_operations vtfs_dir_ops;
 extern const struct file_operations vtfs_file_ops;
 extern const struct super_operations vtfs_super_ops;
 
-/* Funciones compartidas */
+/* shared funcs */
 struct inode* vtfs_get_inode(
     struct super_block* sb, const struct inode* dir, umode_t mode, int i_ino
 );

@@ -26,7 +26,7 @@ static ssize_t vtfs_read(
   snprintf(off_str, sizeof(off_str),"%lu",(unsigned long)*ppos);
   snprintf(len_str, sizeof(len_str),"%lu",(unsigned long)len);
   
-  code = vtfs_http_call(info->token, "read", resp, len + 64, 6,
+  code = vtfs_http_call(info->token, "read", resp, len + 64, 3,
                 "ino", ino_str,
                 "len", len_str,
                 "offset",off_str 
@@ -42,8 +42,6 @@ static ssize_t vtfs_read(
       return 0;
   }
 
-  /* resp contiene solo el payload: el int64 de estado ya lo devolvió
-     vtfs_http_call() */
   got = min(len,(size_t)i_size_read(rl_inode)-*ppos);
 
   if(copy_to_user(buffer, resp, got)){
@@ -92,7 +90,7 @@ static ssize_t vtfs_write(struct file* filep, const char __user* buffer, size_t 
   snprintf(len_str, sizeof(len_str),"%lu",(unsigned long)len);
 
   
-  code = vtfs_http_call(info->token, "write", resp, sizeof(resp), 8,
+  code = vtfs_http_call(info->token, "write", resp, sizeof(resp), 4,
                 "ino", ino_str,
                 "len", len_str,
                 "offset",off_str,
