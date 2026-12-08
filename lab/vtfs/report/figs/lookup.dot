@@ -1,0 +1,25 @@
+digraph lookup {
+  graph [fontname="Noto Sans", fontsize=9, bgcolor="white", pad=0.14,
+         nodesep=0.26, ranksep=0.30];
+  node  [fontname="Noto Sans", fontsize=9, shape=box, style="rounded,filled",
+         fillcolor="#eeeeee", color="#555555", penwidth=0.9,
+         margin="0.13,0.07"];
+  edge  [fontname="Noto Sans", fontsize=8, color="#333333", arrowsize=0.6];
+
+  start  [label="Разрешение имени\n(stat, open, mkdir, …)", fillcolor="#f7f7f7"];
+  cache  [label="Имя уже есть\nв кэше VFS?", shape=diamond, style="filled",
+          fillcolor="#ffffff", margin="0.02,0.02"];
+  hit    [label="Готовый элемент кэша:\nположительный или\nотрицательный\n→ обход продолжается", fillcolor="#e6e6e6"];
+  lookup [label="Метод lookup:\nзапрос к серверу", fillcolor="#e6e6e6"];
+  found  [label="Сервер вернул\nобъект?", shape=diamond, style="filled",
+          fillcolor="#ffffff", margin="0.02,0.02"];
+  pos    [label="Объект связан с именем:\nположительный элемент\n→ обход продолжается", fillcolor="#d9d9d9"];
+  neg    [label="Имя связано с пустым\nобъектом: отрицательный\nэлемент. Повторное\nобращение — без сети", fillcolor="#d9d9d9"];
+
+  start  -> cache;
+  cache  -> hit    [label=" да"];
+  cache  -> lookup [label=" нет"];
+  lookup -> found;
+  found  -> pos [label=" да"];
+  found  -> neg [label=" нет (ENOENT)"];
+}

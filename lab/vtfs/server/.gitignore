@@ -1,0 +1,9 @@
+# secrets (NEVER commit)
+.env
+
+# local SQLite fallback
+vtfs.db
+vtfs.db-*
+
+# Python
+__pycache__/

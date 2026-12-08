@@ -1,0 +1,44 @@
+name: Test VTFS
+
+on:
+  push:
+    paths:
+      - 'lab/vtfs/**'
+      - '.github/workflows/vtfs.yml'
+  pull_request:
+    paths:
+      - 'lab/vtfs/**'
+      - '.github/workflows/vtfs.yml'
+
+jobs:
+  server-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./lab/vtfs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run server API tests
+        run: python3 -m unittest discover -s test -p 'test_*.py' -v
+
+  kernel-module-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./lab/vtfs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools and Linux headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential linux-headers-generic
+
+      - name: Build kernel module
+        run: |
+          KDIR="$(find /usr/src -maxdepth 1 -type d -name 'linux-headers-*-generic' -print | sort -V | tail -n 1)"
+          test -n "$KDIR"
+          make KDIR="$KDIR"

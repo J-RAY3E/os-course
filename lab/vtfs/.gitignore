@@ -3,6 +3,8 @@
 *.mod.o.cmd
 *.ko.cmd
 *.o.cmd
+*.d
+*.o.d
 *.ko
 *.mod
 *.mod.c
@@ -15,4 +17,14 @@ modules.order
 
 # Clangd
 compile_commands.json
+compile_flags.txt
 .cache/
+
+# Editor / Python
+.vscode/
+__pycache__/
+*.pyc
+
+# Local artifacts
+tmp/
+docs/

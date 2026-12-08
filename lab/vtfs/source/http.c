@@ -1,6 +1,11 @@
 #include "http.h"
 
-const char *SERVER_IP = "0.0.0.0";
+#include <linux/in.h>
+#include <linux/net.h>
+#include <linux/socket.h>
+#include <linux/uio.h>
+
+const char *SERVER_IP = "127.0.0.1";
 const int SERVER_PORT = 8080;
 
 // callee should call free_request on received buffer
@@ -142,7 +147,7 @@ int64_t vtfs_http_call(const char *token, const char *method,
                                .sin_addr = {.s_addr = in_aton(SERVER_IP)},
                                .sin_port = htons(SERVER_PORT)};
 
-  error = kernel_connect(sock, (struct sockaddr *)&s_addr,
+  error = kernel_connect(sock, (struct sockaddr_unsized *)&s_addr,
                          sizeof(struct sockaddr_in), 0);
   if (error != 0) {
 
